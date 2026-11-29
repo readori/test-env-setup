@@ -1,0 +1,149 @@
+name: CloudMail Push Gateway Deploy
+
+run-name: CF Mail push gateway deploy @ ${{ inputs.source_ref }}
+
+# Public-runner twin of readori/CloudMail .github/workflows/push-gateway-deploy.yml, for when
+# private-repository Actions are unavailable. Only deployment credentials live here:
+#   - the D1 database id is read from the existing Worker's bindings;
+#   - APNs secrets (APNS_KEY_ID / APNS_TEAM_ID / APNS_PRIVATE_KEY) are already stored on the
+#     Worker and survive `wrangler deploy`, so they are not re-uploaded from this repository.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Private CloudMail branch, tag, or commit SHA'
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cfmail-push-gateway-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Test and deploy cfmail-push-gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      SOURCE_REPOSITORY: readori/CloudMail
+      SOURCE_REF: ${{ inputs.source_ref }}
+      WORKER_NAME: cfmail-push-gateway
+      TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+
+    steps:
+      - name: Validate credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${TARGET_REPO_PAT:-}" ] || missing+=("TARGET_REPO_PAT")
+          [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || missing+=("CLOUDFLARE_API_TOKEN")
+          [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing credentials: ${missing[*]}"
+            exit 1
+          fi
+          echo "::add-mask::$TARGET_REPO_PAT"
+          echo "::add-mask::$CLOUDFLARE_API_TOKEN"
+
+      - name: Checkout private CloudMail source
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="$GITHUB_WORKSPACE/cloudmail-source"
+          mkdir -p "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" init -q .
+          git -C "$SOURCE_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$TARGET_REPO_PAT" | base64 | tr -d '\r\n')"
+          git -C "$SOURCE_DIR" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH_HEADER" \
+            fetch --no-tags --prune --depth=1 origin "$SOURCE_REF"
+          git -C "$SOURCE_DIR" checkout -q --force --detach FETCH_HEAD
+          test -f "$SOURCE_DIR/cfmail-push-gateway/package.json"
+          echo "Private source commit: $(git -C "$SOURCE_DIR" rev-parse HEAD)"
+
+      - name: Set up Node.js 22 and pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_VERSION="22.23.2"
+          ARCHIVE="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location "https://nodejs.org/dist/v${NODE_VERSION}/${ARCHIVE}" --output "$ARCHIVE"
+          curl --fail --silent --show-error --location "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" --output SHASUMS256.txt
+          grep "  ${ARCHIVE}$" SHASUMS256.txt | sha256sum --check --strict
+          tar -xJf "$ARCHIVE"
+          NODE_DIR="$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64"
+          echo "$NODE_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$NODE_DIR/bin:$PATH"
+          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@9.15.9
+          echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
+
+      - name: Install and test
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: Resolve existing D1 binding and render config
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_JSON="$RUNNER_TEMP/gateway-settings.json"
+          curl --fail --silent --show-error \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Accept: application/json" > "$SETTINGS_JSON"
+          python3 - "$SETTINGS_JSON" <<'PY'
+          import json, sys
+          from pathlib import Path
+          settings = json.load(open(sys.argv[1], encoding="utf-8"))
+          if not settings.get("success"):
+              raise SystemExit("::error::Unable to read existing gateway Worker settings")
+          bindings = settings.get("result", {}).get("bindings") or []
+          d1 = [b for b in bindings if b.get("type") == "d1" and b.get("name") == "DB"]
+          if len(d1) != 1:
+              raise SystemExit(f"::error::Expected one existing D1 binding DB, found {len(d1)}")
+          db_id = d1[0].get("database_id") or d1[0].get("id")
+          if not db_id:
+              raise SystemExit("::error::Existing D1 binding DB has no database id")
+          secrets = sorted(b.get("name") for b in bindings if b.get("type") == "secret_text")
+          for name in ("APNS_KEY_ID", "APNS_TEAM_ID", "APNS_PRIVATE_KEY"):
+              if name not in secrets:
+                  raise SystemExit(f"::error::Existing gateway Worker is missing secret {name}")
+          text = Path("wrangler.toml").read_text(encoding="utf-8")
+          if "REPLACE_WITH_D1_DATABASE_ID" not in text:
+              raise SystemExit("::error::wrangler.toml placeholder REPLACE_WITH_D1_DATABASE_ID not found")
+          Path("wrangler-ci.toml").write_text(text.replace("REPLACE_WITH_D1_DATABASE_ID", db_id), encoding="utf-8")
+          print("✅ Existing D1 binding resolved; APNs secrets present on the Worker: " + ", ".join(secrets))
+          PY
+
+      - name: Ensure retry queues
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm wrangler queues info cfmail-apns-retry >/dev/null 2>&1 || pnpm wrangler queues create cfmail-apns-retry
+          pnpm wrangler queues info cfmail-apns-dead-letter >/dev/null 2>&1 || pnpm wrangler queues create cfmail-apns-dead-letter
+
+      - name: Apply D1 migrations
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: pnpm wrangler d1 migrations apply cfmail-push-gateway --remote --config wrangler-ci.toml
+
+      - name: Deploy gateway (existing secrets are kept)
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: pnpm wrangler deploy --config wrangler-ci.toml
+
+      - name: Remove rendered config
+        if: always()
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: rm -f wrangler-ci.toml
