@@ -1,0 +1,658 @@
+# PhoneBench WDA: Appium WebDriverAgent's WebDriverAgentRunner for a real iPhone, signed for
+# development with the owner's Apple team, so PhoneBench (readori/phonebench) can drive the phone
+# through it with go-ios.
+#
+# Source: appium/WebDriverAgent at a pinned release tag AND commit (env WDA_DEFAULT_TAG/_SHA). Any
+# other tag needs its commit too (input wda_sha), and the run checks that the tag still points there.
+# appium/WebDriverAgent moved into the appium/appium-ios monorepo on 2026-11-20; its releases
+# (tags appium-webdriveragent@X.Y.Z, project in packages/webdriveragent) are accepted the same way.
+#
+#   build   : Xcode 26.x -> xcodebuild build-for-testing of the WebDriverAgentRunner scheme for a
+#             generic iOS device, unsigned, with PRODUCT_BUNDLE_IDENTIFIER set on the command line
+#             (the runner app becomes <id>.xctrunner; the project is not edited). Then, and only
+#             then, signing material: Match (readonly) installs the development certificate and the
+#             development profile of the runner bundle ID; the profile must hold every device of
+#             PHONEBENCH_UDIDS. The runner app is signed with that identity and profile and packed
+#             as WDA.ipa (Payload/WebDriverAgentRunner-Runner.app), the form `ios install` of
+#             go-ios 1.2.1 takes for an app that is already signed. The IPA is encrypted with
+#             PHONEBENCH_ARTIFACT_PASSWORD and kept as a 3-day artifact.
+#   profile : one-time setup, and again for a new iPhone, a new runner bundle ID or a renewal.
+#             Needs confirm=WRITE. Registers the runner bundle ID and the devices of
+#             PHONEBENCH_UDIDS with the App Store Connect API where missing, then writes a
+#             development profile for the runner bundle ID to the shared Match repo
+#             (readori/readori-certificates), reusing the development certificate stored there or,
+#             if Match has none, creating one Apple Development certificate. Then builds as above.
+#
+# go-ios 1.2.1: `ios install --path=WDA.ipa` sends a signed .ipa or .app as it is. `ios ui install
+# wda` always re-signs with a P12 and a profile on the Windows machine, so it would need the private
+# key off the runner; this workflow never exports it. `ios ui run wda --bundleid=<runner id>` (what
+# PhoneBench runs) or `ios runwda` starts the installed runner.
+#
+# Triggers: workflow_dispatch, or a push to main that changes ci-requests/phonebench-wda.env. The
+# request file is plain KEY=VALUE text, parsed with strict patterns and never executed:
+#
+#   MODE=build                            # build (default) | profile
+#   CONFIRM=WRITE                         # profile only
+#   WDA_TAG=v16.15.3                      # optional; default WDA_DEFAULT_TAG
+#   WDA_SHA=<40 hex>                      # needed when WDA_TAG is not the default
+#   RUNNER_BUNDLE_ID=com.remohop.wda      # optional; with or without .xctrunner
+#
+# The iPhone UDIDs never come from an input or the request file (both public): only from the
+# secret PHONEBENCH_UDIDS.
+#
+# Secrets: TARGET_REPO_PAT (the Match repo), MATCH_PASSWORD, ASC_ISSUER_ID, ASC_KEY_ID,
+# ASC_PRIVATE_KEY, ASC_TEAM_ID, PHONEBENCH_UDIDS (comma-separated iPhone UDIDs),
+# PHONEBENCH_ARTIFACT_PASSWORD (at least 16 characters; encrypts the artifact).
+#
+# Safety rules (public repo, public logs and artifacts): actions pinned to commit SHAs; fastlane from
+# a pinned gem; each secret reaches only the steps that use it, and the WDA build (third-party
+# code, including its scheme post-action) runs with none of them and before any signing material
+# exists; every UDID is masked and never printed (only counts); the profile, the certificate and
+# the identity's name are never printed; xcodebuild and fastlane write to log files and only
+# filtered error lines are shown; the signed IPA leaves the runner only encrypted; the keychain,
+# the API key and all work files are removed at the end.
+name: PhoneBench WDA
+
+run-name: PhoneBench WDA · ${{ github.event_name == 'push' && 'request (ci-requests/phonebench-wda.env)' || format('{0} · {1} · {2}', inputs.mode, inputs.wda_tag, inputs.runner_bundle_id) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'build = signed WDA.ipa from the signing material in Match (readonly); profile = register bundle ID and devices, write the development profile to Match (needs confirm=WRITE), then build'
+        required: true
+        default: 'build'
+        type: choice
+        options: [build, profile]
+      confirm:
+        description: 'profile mode only: type WRITE'
+        required: false
+        default: ''
+        type: string
+      wda_tag:
+        description: 'WebDriverAgent release tag: vX.Y.Z (appium/WebDriverAgent) or appium-webdriveragent@X.Y.Z (appium/appium-ios)'
+        required: true
+        default: 'v16.15.3'
+        type: string
+      wda_sha:
+        description: 'Commit of wda_tag (40 hex). Empty = the pinned commit of the default tag; required for any other tag'
+        required: false
+        default: ''
+        type: string
+      runner_bundle_id:
+        description: 'Runner bundle ID, with or without .xctrunner (com.remohop.wda -> com.remohop.wda.xctrunner)'
+        required: true
+        default: 'com.remohop.wda.xctrunner'
+        type: string
+  push:
+    branches: [main]
+    paths: ['ci-requests/phonebench-wda.env']
+
+permissions:
+  contents: read
+
+# One run at a time, never cancelled: a Match write must not be cut off.
+concurrency:
+  group: phonebench-wda
+  cancel-in-progress: false
+
+env:
+  # Last release of appium/WebDriverAgent before the move to appium/appium-ios (2026-10-16). Has the
+  # Xcode 26 project settings and the iOS 27 fixes; its XCTest dependencies come from the phone's
+  # developer disk image at run time (see the signing step), so it is not tied to the Xcode here.
+  WDA_DEFAULT_TAG: v16.15.3
+  WDA_DEFAULT_SHA: 02cb92f0e93c8b021443bcbb8eeb80932c113220
+  DEFAULT_RUNNER_BUNDLE_ID: com.remohop.wda.xctrunner
+  BUNDLE_ID_NAME: PhoneBench WDA Runner
+  XCODE_MAJOR_WANTED: '26'
+  MATCH_GIT_URL: https://github.com/readori/readori-certificates.git
+  MATCH_GIT_BRANCH: main
+  FASTLANE_VERSION: '2.238.0'
+  CI: '1'
+  LANG: en_US.UTF-8
+
+jobs:
+  wda:
+    name: Build and sign WebDriverAgentRunner
+    runs-on: macos-26
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Validate request and credentials
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          PHONEBENCH_UDIDS: ${{ secrets.PHONEBENCH_UDIDS }}
+          PHONEBENCH_ARTIFACT_PASSWORD: ${{ secrets.PHONEBENCH_ARTIFACT_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_CONFIRM: ${{ inputs.confirm }}
+          INPUT_WDA_TAG: ${{ inputs.wda_tag }}
+          INPUT_WDA_SHA: ${{ inputs.wda_sha }}
+          INPUT_RUNNER: ${{ inputs.runner_bundle_id }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/phonebench-wda.env
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == 'push' ]]; then
+            # Only the request file of this exact commit (public repo, no credentials).
+            REQ="$RUNNER_TEMP/phonebench-wda-request.env"
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$REQ" || { echo '::error::Could not read ci-requests/phonebench-wda.env at this commit.'; exit 64; }
+            # Plain text, read line by line; never sourced or executed.
+            get() { sed -n "s/^$1=//p" "$REQ" | head -n 1 | tr -d '\r'; }
+            MODE="$(get MODE)"; CONFIRM="$(get CONFIRM)"; WDA_TAG="$(get WDA_TAG)"; WDA_SHA="$(get WDA_SHA)"; RUNNER_IN="$(get RUNNER_BUNDLE_ID)"
+          else
+            MODE="${INPUT_MODE:-}"; CONFIRM="${INPUT_CONFIRM:-}"; WDA_TAG="${INPUT_WDA_TAG:-}"; WDA_SHA="${INPUT_WDA_SHA:-}"; RUNNER_IN="${INPUT_RUNNER:-}"
+          fi
+          MODE="${MODE:-build}"; WDA_TAG="${WDA_TAG:-$WDA_DEFAULT_TAG}"; RUNNER_IN="${RUNNER_IN:-$DEFAULT_RUNNER_BUNDLE_ID}"
+          case "$MODE" in build|profile) ;; *) echo '::error::mode must be build or profile.'; exit 64 ;; esac
+          if [[ "$MODE" == 'profile' && "$CONFIRM" != 'WRITE' ]]; then
+            echo '::error::profile mode registers devices and writes to the shared Match repo: set confirm=WRITE.'; exit 64
+          fi
+
+          # WebDriverAgent source: repository and project directory follow from the tag's form.
+          if [[ "$WDA_TAG" =~ ^v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+            WDA_REPOSITORY=appium/WebDriverAgent; WDA_DIR=.
+          elif [[ "$WDA_TAG" =~ ^appium-webdriveragent@[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+            WDA_REPOSITORY=appium/appium-ios; WDA_DIR=packages/webdriveragent
+          else
+            echo '::error::wda_tag must be vX.Y.Z (appium/WebDriverAgent) or appium-webdriveragent@X.Y.Z (appium/appium-ios).'; exit 64
+          fi
+          WDA_SHA="$(printf '%s' "$WDA_SHA" | tr 'A-F' 'a-f')"
+          if [[ -z "$WDA_SHA" ]]; then
+            [[ "$WDA_TAG" == "$WDA_DEFAULT_TAG" ]] || { echo "::error::wda_sha (the tag's 40-hex commit) is required for a tag other than $WDA_DEFAULT_TAG."; exit 64; }
+            WDA_SHA="$WDA_DEFAULT_SHA"
+          fi
+          [[ "$WDA_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::wda_sha must be a full 40-hex commit SHA.'; exit 64; }
+
+          # Runner bundle ID: <base>.xctrunner, where <base> is WebDriverAgentRunner's PRODUCT_BUNDLE_IDENTIFIER.
+          RUNNER="$RUNNER_IN"; [[ "$RUNNER" == *.xctrunner ]] || RUNNER="$RUNNER.xctrunner"
+          BASE="${RUNNER%.xctrunner}"
+          [[ "$BASE" =~ ^[A-Za-z][A-Za-z0-9-]*(\.[A-Za-z0-9-]+)+$ && ${#RUNNER} -le 150 ]] || {
+            echo '::error::runner_bundle_id must be a reverse-DNS ID such as com.remohop.wda or com.remohop.wda.xctrunner (letters, digits, - and . only).'; exit 64
+          }
+
+          purpose() {
+            case "$1" in
+              TARGET_REPO_PAT) echo 'read and write access to the Match repo readori/readori-certificates' ;;
+              MATCH_PASSWORD) echo 'decrypts the Match repo' ;;
+              ASC_ISSUER_ID|ASC_KEY_ID|ASC_PRIVATE_KEY) echo 'App Store Connect API key (.p8) for Match and device registration' ;;
+              ASC_TEAM_ID) echo 'the Apple Developer team ID' ;;
+              PHONEBENCH_UDIDS) echo 'comma-separated UDIDs of the iPhones that may run the runner' ;;
+              PHONEBENCH_ARTIFACT_PASSWORD) echo 'encrypts the IPA before it is uploaded; at least 16 characters' ;;
+            esac
+          }
+          missing=0
+          for name in TARGET_REPO_PAT MATCH_PASSWORD ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY ASC_TEAM_ID PHONEBENCH_UDIDS PHONEBENCH_ARTIFACT_PASSWORD; do
+            [[ -n "${!name:-}" ]] || { echo "::error::Missing secret $name ($(purpose "$name"))."; missing=1; }
+          done
+          (( missing == 0 )) || exit 78
+          (( ${#PHONEBENCH_ARTIFACT_PASSWORD} >= 16 )) || { echo '::error::Secret PHONEBENCH_ARTIFACT_PASSWORD must be at least 16 characters.'; exit 78; }
+
+          # UDIDs: mask each one (as given, upper and lower case) before anything could print it.
+          IFS=',' read -r -a UDID_LIST <<< "$PHONEBENCH_UDIDS"
+          n=0; bad=0
+          for raw in ${UDID_LIST[@]+"${UDID_LIST[@]}"}; do
+            u="$(printf '%s' "$raw" | tr -d ' \t\r\n')"
+            [[ -n "$u" ]] || continue
+            n=$((n + 1))
+            echo "::add-mask::$u"
+            echo "::add-mask::$(printf '%s' "$u" | tr 'a-f' 'A-F')"
+            echo "::add-mask::$(printf '%s' "$u" | tr 'A-F' 'a-f')"
+            if [[ ! "$u" =~ ^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}$ && ! "$u" =~ ^[0-9A-Fa-f]{40}$ ]]; then
+              echo "::error::Secret PHONEBENCH_UDIDS: entry $n is not an iPhone UDID (8-16 hex digits with a dash, or 40 hex digits)."; bad=1
+            fi
+          done
+          (( n > 0 )) || { echo '::error::Secret PHONEBENCH_UDIDS holds no UDID.'; exit 78; }
+          (( bad == 0 )) || exit 78
+
+          {
+            echo "MODE=$MODE"
+            echo "WDA_TAG=$WDA_TAG"; echo "WDA_SHA=$WDA_SHA"; echo "WDA_REPOSITORY=$WDA_REPOSITORY"; echo "WDA_DIR=$WDA_DIR"
+            echo "RUNNER_BUNDLE_ID=$RUNNER"; echo "WDA_PRODUCT_BUNDLE_ID=$BASE"
+            echo "PHONEBENCH_DEVICE_COUNT=$n"
+          } >> "$GITHUB_ENV"
+          { echo "### PhoneBench WDA · $MODE"; echo
+            echo "- WebDriverAgent: \`$WDA_REPOSITORY\` tag \`$WDA_TAG\` (\`${WDA_SHA:0:12}\`)"
+            echo "- Runner bundle ID: \`$RUNNER\`"; echo "- Devices in PHONEBENCH_UDIDS: $n"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "Trigger: $EVENT_NAME · mode: $MODE · WDA $WDA_TAG (${WDA_SHA:0:12}) · runner $RUNNER · devices: $n"
+
+      - name: Checkout WebDriverAgent (pinned commit)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.WDA_REPOSITORY }}
+          ref: ${{ env.WDA_SHA }}
+          path: wda
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify the tag and the project layout
+        working-directory: wda/${{ env.WDA_DIR }}
+        run: |
+          set -euo pipefail
+          HEAD_SHA="$(git rev-parse HEAD)"
+          [[ "$HEAD_SHA" == "$WDA_SHA" ]] || { echo "::error::Checked out $HEAD_SHA, expected $WDA_SHA."; exit 65; }
+          # The tag must still point at the pinned commit (peeled if it is an annotated tag).
+          TAG_SHA="$(git ls-remote --tags "https://github.com/$WDA_REPOSITORY.git" \
+            | awk -v t="refs/tags/$WDA_TAG" '$2 == t "^{}" {p = $1} $2 == t {l = $1} END {print (p != "" ? p : l)}')"
+          [[ "$TAG_SHA" == "$WDA_SHA" ]] || { echo "::error::Tag $WDA_TAG of $WDA_REPOSITORY is ${TAG_SHA:-missing}, not the pinned $WDA_SHA."; exit 65; }
+          P=WebDriverAgent.xcodeproj/project.pbxproj
+          for f in "$P" WebDriverAgent.xcodeproj/xcshareddata/xcschemes/WebDriverAgentRunner.xcscheme WebDriverAgentRunner/Info.plist; do
+            [[ -f "$f" ]] || { echo "::error::$f is missing at $WDA_TAG."; exit 66; }
+          done
+          # The runner's bundle ID is PRODUCT_BUNDLE_IDENTIFIER of WebDriverAgentRunner plus .xctrunner
+          # (USES_XCTRUNNER); the build below overrides PRODUCT_BUNDLE_IDENTIFIER, as Appium does.
+          grep -q 'PRODUCT_BUNDLE_IDENTIFIER = com.facebook.WebDriverAgentRunner;' "$P" || { echo '::error::WebDriverAgentRunner no longer sets PRODUCT_BUNDLE_IDENTIFIER the expected way.'; exit 65; }
+          grep -q 'USES_XCTRUNNER = YES;' "$P" || { echo '::error::WebDriverAgentRunner no longer uses an XCTRunner host app.'; exit 65; }
+          echo "WebDriverAgent $WDA_TAG = ${WDA_SHA:0:12}: tag and layout OK"
+
+      - name: Select Xcode 26.x
+        run: |
+          set -euo pipefail
+          XCODE_APP=''; BEST=''
+          for app in /Applications/Xcode*.app; do
+            [[ -d "$app/Contents/Developer" ]] || continue
+            case "$app" in *[Bb]eta*) continue ;; esac
+            v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            [[ "${v%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then BEST="$v"; XCODE_APP="$app"; fi
+          done
+          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x on this runner."; for a in /Applications/Xcode*.app; do echo "  ${a#/Applications/}"; done; exit 69; }
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      # Third-party code (the project and its scheme post-action) runs here: no secret in the
+      # environment, no keychain, no Match checkout yet.
+      - name: Build WebDriverAgentRunner for iOS devices (unsigned)
+        working-directory: wda/${{ env.WDA_DIR }}
+        run: |
+          set -euo pipefail
+          DD="$RUNNER_TEMP/wda-derived"; LOG="$RUNNER_TEMP/wda-build.log"
+          rm -rf "$DD"
+          set +e
+          xcodebuild build-for-testing -quiet \
+            -project WebDriverAgent.xcodeproj -scheme WebDriverAgentRunner -configuration Debug \
+            -destination 'generic/platform=iOS' -derivedDataPath "$DD" \
+            PRODUCT_BUNDLE_IDENTIFIER="$WDA_PRODUCT_BUNDLE_ID" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
+            GCC_TREAT_WARNINGS_AS_ERRORS=0 COMPILER_INDEX_STORE_ENABLE=NO > "$LOG" 2>&1
+          st=$?
+          set -e
+          if [[ "$st" -ne 0 ]]; then
+            grep -E 'error:|\*\* (TEST )?BUILD FAILED' "$LOG" | cut -c1-400 | sort -u | head -n 40 || true
+            echo "::error::xcodebuild build-for-testing failed (exit $st)."; exit 65
+          fi
+          APP="$DD/Build/Products/Debug-iphoneos/WebDriverAgentRunner-Runner.app"
+          [[ -d "$APP" ]] || { echo '::error::WebDriverAgentRunner-Runner.app was not produced.'; find "$DD/Build/Products" -maxdepth 2 -name '*.app' | sed "s#^$DD/##" || true; exit 65; }
+          PB=/usr/libexec/PlistBuddy
+          BID="$($PB -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          [[ "$BID" == "$RUNNER_BUNDLE_ID" ]] || { echo "::error::The runner's bundle ID is $BID, expected $RUNNER_BUNDLE_ID."; exit 65; }
+          [[ -d "$APP/PlugIns/WebDriverAgentRunner.xctest" ]] || { echo '::error::PlugIns/WebDriverAgentRunner.xctest is missing.'; exit 65; }
+          EXE="$($PB -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          lipo -archs "$APP/$EXE" | grep -qw arm64 || { echo '::error::The runner is not an arm64 build.'; exit 65; }
+          echo "WDA_APP=$APP" >> "$GITHUB_ENV"
+          echo "Built $BID · $(du -sh "$APP" | cut -f1)"
+
+      # ---- signing material: only after the build above ----
+      - name: Install pinned fastlane
+        run: |
+          set -euo pipefail
+          GH="$RUNNER_TEMP/fastlane-gems"; rm -rf "$GH"; mkdir -p "$GH"
+          GEM_HOME="$GH" GEM_PATH="$GH" gem install --no-document fastlane -v "$FASTLANE_VERSION" > /dev/null
+          echo "GEM_HOME=$GH" >> "$GITHUB_ENV"; echo "GEM_PATH=$GH" >> "$GITHUB_ENV"; echo "$GH/bin" >> "$GITHUB_PATH"
+
+      - name: Create ephemeral keychain and App Store Connect API key
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_NAME="phonebench-wda-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          KEYCHAIN_PATH="$HOME/Library/Keychains/$KEYCHAIN_NAME"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_NAME"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          LOGIN_KEYCHAIN="$(security default-keychain -d user | tr -d '"' | xargs)"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "$LOGIN_KEYCHAIN"
+          {
+            echo "ORIGINAL_DEFAULT_KEYCHAIN=$LOGIN_KEYCHAIN"
+            echo "KEYCHAIN_NAME=$KEYCHAIN_NAME"; echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+            echo "KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          ASC_DIR="$RUNNER_TEMP/phonebench-asc"; mkdir -p "$ASC_DIR" "$HOME/.appstoreconnect/private_keys"
+          python3 - "$ASC_DIR" <<'PY'
+          import base64, json, os, sys
+          from pathlib import Path
+          raw = os.environ['ASC_PRIVATE_KEY'].strip().replace('\\n', '\n')
+          key = raw if 'PRIVATE KEY' in raw else base64.b64decode(''.join(raw.split())).decode('utf-8').strip()
+          if 'PRIVATE KEY' not in key:
+              raise SystemExit('ASC_PRIVATE_KEY is not a .p8 key')
+          kid = os.environ['ASC_KEY_ID']
+          d = Path(sys.argv[1])
+          for p in (d / f'AuthKey_{kid}.p8', Path.home() / '.appstoreconnect' / 'private_keys' / f'AuthKey_{kid}.p8'):
+              p.write_text(key + '\n', encoding='utf-8'); os.chmod(p, 0o600)
+          (d / 'api-key.json').write_text(json.dumps({'key_id': kid, 'issuer_id': os.environ['ASC_ISSUER_ID'], 'key': key, 'in_house': False}), encoding='utf-8')
+          os.chmod(d / 'api-key.json', 0o600)
+          PY
+          echo "ASC_API_KEY_JSON=$ASC_DIR/api-key.json" >> "$GITHUB_ENV"
+
+          MATCH_AUTH="$(printf '%s:%s' 'readori' "$TARGET_REPO_PAT" | base64 | tr -d '\n')"
+          echo "::add-mask::$MATCH_AUTH"
+          echo "MATCH_AUTH=$MATCH_AUTH" >> "$GITHUB_ENV"
+
+      # ---- profile mode: Apple Developer portal and Match writes ----
+      - name: Register the runner bundle ID and the devices if missing (App Store Connect API)
+        if: env.MODE == 'profile'
+        env:
+          PHONEBENCH_UDIDS: ${{ secrets.PHONEBENCH_UDIDS }}
+        run: |
+          set -euo pipefail
+          ruby - <<'RUBY'
+          require 'spaceship'
+          require 'json'
+          k = JSON.parse(File.read(ENV.fetch('ASC_API_KEY_JSON')))
+          Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(key_id: k['key_id'], issuer_id: k['issuer_id'], key: k['key'])
+          id = ENV.fetch('RUNNER_BUNDLE_ID')
+          if Spaceship::ConnectAPI::BundleId.find(id)
+            puts "Bundle ID already registered: #{id}"
+          else
+            Spaceship::ConnectAPI::BundleId.create(name: ENV.fetch('BUNDLE_ID_NAME'), identifier: id, platform: 'IOS')
+            puts "Bundle ID registered: #{id}"
+          end
+          # Devices are matched by UDID without printing one; only their position in the secret is shown.
+          udids = ENV.fetch('PHONEBENCH_UDIDS').split(',').map(&:strip).reject(&:empty?)
+          known = Spaceship::ConnectAPI::Device.all
+          udids.each_with_index do |u, i|
+            d = known.find { |x| x.udid.to_s.casecmp?(u) }
+            if d.nil?
+              Spaceship::ConnectAPI::Device.create(name: "PhoneBench #{i + 1}", platform: 'IOS', udid: u)
+              puts "Device #{i + 1}: registered"
+            elsif d.status.to_s != 'ENABLED'
+              abort "::error::Device #{i + 1} of PHONEBENCH_UDIDS is registered but disabled. Enable it in the Apple Developer portal (Devices), then run again."
+            else
+              puts "Device #{i + 1}: already registered"
+            end
+          end
+          begin
+            certs = Spaceship::ConnectAPI::Certificate.all(filter: { certificateType: 'DEVELOPMENT,IOS_DEVELOPMENT' })
+            puts "Development certificates on the team: #{certs.size} (Apple allows only a few; Match reuses one)"
+          rescue StandardError => e
+            puts "Development certificates on the team: unknown (#{e.class})"
+          end
+          RUBY
+
+      - name: Write the development profile to Match (certificate reused if stored)
+        if: env.MODE == 'profile'
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          COMMON=(--git_url "$MATCH_GIT_URL" --git_branch "$MATCH_GIT_BRANCH" --git_basic_authorization "$MATCH_AUTH"
+                  --team_id "$ASC_TEAM_ID" --api_key_path "$ASC_API_KEY_JSON"
+                  --keychain_name "$KEYCHAIN_NAME" --keychain_password "$KEYCHAIN_PASSWORD")
+          show() { grep -iE 'error|could not|couldn.t|maximum|limit|not found|denied|invalid|no code signing' "$1" | cut -c1-300 | sort -u | head -n 15 || true; }
+          # Preflight (readonly, no profiles): is a development certificate already stored in Match?
+          if MATCH_READONLY=true fastlane match development --app_identifier "$RUNNER_BUNDLE_ID" \
+               --readonly true --skip_provisioning_profiles true "${COMMON[@]}" > "$RUNNER_TEMP/match-pre.log" 2>&1; then
+            echo 'Match: a development certificate is stored and will be reused.'
+          else
+            show "$RUNNER_TEMP/match-pre.log"
+            echo '::notice::Match has no usable development certificate: this run creates one Apple Development certificate and stores it in Match.'
+          fi
+          # --force: a new profile with every enabled device of the team, and a fresh expiry date.
+          if ! MATCH_READONLY=false fastlane match development --app_identifier "$RUNNER_BUNDLE_ID" \
+               --readonly false --force true --generate_apple_certs true --skip_confirmation true \
+               "${COMMON[@]}" > "$RUNNER_TEMP/match-write.log" 2>&1; then
+            show "$RUNNER_TEMP/match-write.log"
+            echo '::error::Match could not write the development certificate/profile. If Apple refused a new certificate because the team has reached its limit, revoke an unused Apple Development certificate in the Developer portal or import one into Match (fastlane match import), then run again.'
+            exit 65
+          fi
+          echo "Development profile for $RUNNER_BUNDLE_ID written to Match."
+          echo "- Development profile for \`$RUNNER_BUNDLE_ID\` written to the shared Match repo." >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- both modes ----
+      - name: Install the development signing assets with Match (readonly)
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          MATCH_READONLY=true fastlane match development --app_identifier "$RUNNER_BUNDLE_ID" \
+            --git_url "$MATCH_GIT_URL" --git_branch "$MATCH_GIT_BRANCH" --git_basic_authorization "$MATCH_AUTH" \
+            --team_id "$ASC_TEAM_ID" --api_key_path "$ASC_API_KEY_JSON" \
+            --keychain_name "$KEYCHAIN_NAME" --keychain_password "$KEYCHAIN_PASSWORD" \
+            --shallow_clone true --clone_branch_directly true --readonly true > "$RUNNER_TEMP/match.log" 2>&1 \
+            || { grep -iE 'error|could not|couldn.t|no matching' "$RUNNER_TEMP/match.log" | cut -c1-300 | head -n 10; echo "::error::Readonly Match has no development certificate/profile for $RUNNER_BUNDLE_ID. First run, new iPhone or new bundle ID? Run mode=profile with confirm=WRITE."; exit 65; }
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          echo 'Match (readonly): development certificate and profile installed.'
+
+      - name: Check the development profile (bundle ID, devices, expiry, certificate)
+        env:
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          PHONEBENCH_UDIDS: ${{ secrets.PHONEBENCH_UDIDS }}
+        run: |
+          set -euo pipefail
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" > "$RUNNER_TEMP/wda-identities.txt"
+          python3 - "$RUNNER_TEMP/wda-identities.txt" <<'PY'
+          import datetime, glob, hashlib, os, plistlib, re, subprocess, sys
+          team, runner = os.environ['ASC_TEAM_ID'], os.environ['RUNNER_BUNDLE_ID']
+          want = [u.strip().upper() for u in os.environ['PHONEBENCH_UDIDS'].split(',') if u.strip()]
+          home = os.path.expanduser('~')
+          found = []
+          for d in (f'{home}/Library/MobileDevice/Provisioning Profiles', f'{home}/Library/Developer/Xcode/UserData/Provisioning Profiles'):
+              for p in glob.glob(os.path.join(d, '*.mobileprovision')):
+                  try:
+                      pl = plistlib.loads(subprocess.run(['security', 'cms', '-D', '-i', p], capture_output=True, check=True).stdout)
+                  except Exception:
+                      continue
+                  ent = pl.get('Entitlements', {})
+                  if ent.get('application-identifier') == f'{team}.{runner}' and ent.get('get-task-allow') is True:
+                      found.append((pl.get('ExpirationDate'), p, pl))
+          if not found:
+              print(f'::error::No development profile for {runner} was installed by Match. Run mode=profile with confirm=WRITE.')
+              sys.exit(65)
+          found.sort(key=lambda f: f[0])
+          exp, path, pl = found[-1]
+          now = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None)
+          if exp <= now:
+              print(f'::error::The development profile for {runner} expired on {exp:%Y-%m-%d}. Run mode=profile with confirm=WRITE.')
+              sys.exit(65)
+          if team not in pl.get('TeamIdentifier', []):
+              print('::error::The profile belongs to another team than ASC_TEAM_ID.')
+              sys.exit(65)
+          devices = {d.upper() for d in pl.get('ProvisionedDevices', [])}
+          if not devices:
+              print('::error::The profile lists no devices (not a development profile).')
+              sys.exit(65)
+          missing = [str(i + 1) for i, u in enumerate(want) if u not in devices]
+          if missing:
+              print(f'::error::{len(missing)} of {len(want)} device(s) of PHONEBENCH_UDIDS (entries {", ".join(missing)}) are not in the development profile. Run mode=profile with confirm=WRITE to register them and renew the profile.')
+              sys.exit(65)
+          certs = {hashlib.sha1(c).hexdigest().upper() for c in pl.get('DeveloperCertificates', [])}
+          ids = re.findall(r'^\s*\d+\)\s+([0-9A-F]{40})\s+"', open(sys.argv[1], encoding='utf-8').read(), re.M)
+          pick = next((h for h in ids if h in certs), None)
+          if not pick:
+              print('::error::No signing identity in the keychain matches a certificate of the profile. Run mode=profile with confirm=WRITE.')
+              sys.exit(65)
+          days = (exp - now).days
+          if days < 30:
+              print(f'::warning::The development profile expires in {days} days ({exp:%Y-%m-%d}); renew it with mode=profile, confirm=WRITE.')
+          with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as e:
+              e.write(f'WDA_PROFILE_PATH={path}\nSIGN_IDENTITY={pick}\nPROFILE_EXPIRES={exp:%Y-%m-%d}\nPROFILE_DEVICE_COUNT={len(devices)}\n')
+          print(f'Development profile for {runner}: {len(devices)} device(s), all {len(want)} of PHONEBENCH_UDIDS present, expires {exp:%Y-%m-%d} ({days} days); certificate in the keychain: yes')
+          PY
+          rm -f "$RUNNER_TEMP/wda-identities.txt"
+
+      - name: Sign the runner and pack WDA.ipa
+        env:
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          PHONEBENCH_UDIDS: ${{ secrets.PHONEBENCH_UDIDS }}
+        run: |
+          set -euo pipefail
+          W="$RUNNER_TEMP/wda-sign"; rm -rf "$W"; mkdir -p "$W/Payload" "$W/out"
+          APP="$W/Payload/WebDriverAgentRunner-Runner.app"
+          ditto "$WDA_APP" "$APP"
+          # As in WebDriverAgent's own real-device package (Scripts/ci/build-real.sh): drop the
+          # runner's top-level Frameworks (XCTest and friends copied from this Xcode), so they
+          # load from the iPhone's developer disk image and match its iOS version (27.x).
+          # WebDriverAgentLib.framework stays inside PlugIns/WebDriverAgentRunner.xctest.
+          rm -rf "$APP/Frameworks"
+          [[ -z "$(find "$APP" -type l -print -quit)" ]] || { echo '::error::The runner contains symbolic links; an .ipa for zip conduit cannot carry them.'; exit 65; }
+          cp "$WDA_PROFILE_PATH" "$APP/embedded.mobileprovision"
+          security cms -D -i "$WDA_PROFILE_PATH" > "$W/profile.plist"
+          plutil -extract Entitlements xml1 -o "$W/entitlements.plist" "$W/profile.plist"
+          # DER entitlements (needed by current iOS) where this codesign has the option.
+          DER=()
+          cp /usr/bin/true "$W/probe"
+          if codesign --force --sign - --generate-entitlement-der "$W/probe" >/dev/null 2>&1; then DER=(--generate-entitlement-der); fi
+          rm -f "$W/probe"
+          sign() { codesign --force --sign "$SIGN_IDENTITY" --keychain "$KEYCHAIN_PATH" --timestamp=none "$@" > /dev/null 2> "$W/codesign.err"; }
+          # Nested code first (find -depth lists contents before their bundle), then the app.
+          nested=0
+          while IFS= read -r -d '' item; do
+            case "$item" in *.appex) echo '::error::Unexpected app extension in the runner.'; exit 65 ;; esac
+            sign "$item" || { cut -c1-300 "$W/codesign.err" | head -n 5; echo "::error::codesign failed for ${item#"$W/Payload/"}"; exit 65; }
+            nested=$((nested + 1))
+          done < <(find "$APP" -mindepth 1 -depth \( -name '*.framework' -o -name '*.dylib' -o -name '*.xctest' -o -name '*.appex' \) -print0)
+          sign --entitlements "$W/entitlements.plist" ${DER[@]+"${DER[@]}"} "$APP" \
+            || { cut -c1-300 "$W/codesign.err" | head -n 5; echo '::error::codesign failed for the runner app.'; exit 65; }
+
+          # Verify: signature, identifier, team (not printed), signed entitlements, embedded profile.
+          codesign --verify --strict --deep "$APP" || { echo '::error::codesign --verify failed.'; exit 65; }
+          codesign -dv "$APP" > "$W/cs.txt" 2>&1
+          grep -E '^(Identifier|Format|CodeDirectory|Signature size|Info.plist entries|Sealed Resources)=' "$W/cs.txt" || true
+          grep -qx "Identifier=$RUNNER_BUNDLE_ID" "$W/cs.txt" || { echo '::error::Signed identifier differs from the runner bundle ID.'; exit 65; }
+          grep -qx "TeamIdentifier=$ASC_TEAM_ID" "$W/cs.txt" || { echo '::error::Signed team differs from ASC_TEAM_ID.'; exit 65; }
+          codesign -d --entitlements :- "$APP" > "$W/signed-ent.plist" 2>/dev/null || { echo '::error::Could not read the signed entitlements.'; exit 65; }
+          security cms -D -i "$APP/embedded.mobileprovision" > "$W/embedded.plist"
+          python3 - "$W/signed-ent.plist" "$W/embedded.plist" <<'PY'
+          import os, plistlib, sys
+          team, runner = os.environ['ASC_TEAM_ID'], os.environ['RUNNER_BUNDLE_ID']
+          want = [u.strip().upper() for u in os.environ['PHONEBENCH_UDIDS'].split(',') if u.strip()]
+          ent = plistlib.load(open(sys.argv[1], 'rb'))
+          prof = plistlib.load(open(sys.argv[2], 'rb'))
+          if ent.get('application-identifier') != f'{team}.{runner}' or ent.get('get-task-allow') is not True:
+              print('::error::The signed entitlements are not development entitlements for the runner bundle ID.')
+              sys.exit(65)
+          pent = prof.get('Entitlements', {})
+          if pent.get('application-identifier') != f'{team}.{runner}':
+              print('::error::The embedded profile is for another bundle ID.')
+              sys.exit(65)
+          devices = {d.upper() for d in prof.get('ProvisionedDevices', [])}
+          if any(u not in devices for u in want):
+              print('::error::The embedded profile does not hold every device of PHONEBENCH_UDIDS.')
+              sys.exit(65)
+          print(f'Embedded profile: bundle ID {runner}, development (get-task-allow), {len(devices)} device(s), all {len(want)} of PHONEBENCH_UDIDS present')
+          PY
+          rm -f "$W/profile.plist" "$W/embedded.plist" "$W/signed-ent.plist" "$W/entitlements.plist" "$W/cs.txt"
+
+          # The .ipa go-ios installs as it is: Payload/WebDriverAgentRunner-Runner.app.
+          IPA="$W/out/WDA.ipa"
+          (cd "$W" && zip -qr -X "$IPA" Payload)
+          V="$W/verify"; mkdir -p "$V"; unzip -q "$IPA" -d "$V"
+          codesign --verify --strict --deep "$V/Payload/WebDriverAgentRunner-Runner.app" || { echo '::error::The packed IPA does not verify.'; exit 65; }
+          rm -rf "$V" "$W/Payload"
+          echo "WDA_IPA=$IPA" >> "$GITHUB_ENV"
+          echo "Signed: $nested nested bundle(s) and the runner app; WDA.ipa $(du -h "$IPA" | cut -f1)"
+
+      - name: Encrypt WDA.ipa
+        env:
+          PASS: ${{ secrets.PHONEBENCH_ARTIFACT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # OpenSSL 3 (macOS's LibreSSL may lack -pbkdf2); the same command decrypts on Windows.
+          OSSL=openssl
+          for c in /opt/homebrew/opt/openssl@3/bin/openssl /usr/local/opt/openssl@3/bin/openssl; do
+            if [[ -x "$c" ]]; then OSSL="$c"; break; fi
+          done
+          "$OSSL" version | grep -q '^OpenSSL 3' || { echo '::error::OpenSSL 3 is not available on this runner.'; exit 69; }
+          OUT="$RUNNER_TEMP/phonebench-wda-out"; rm -rf "$OUT"; mkdir -p "$OUT"
+          ENC="$OUT/WDA.ipa.enc"
+          "$OSSL" enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$WDA_IPA" -out "$ENC"
+          # Round trip before upload: the password decrypts it to the same bytes.
+          RT="$RUNNER_TEMP/wda-sign/roundtrip.ipa"
+          "$OSSL" enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$ENC" -out "$RT"
+          cmp -s "$RT" "$WDA_IPA" || { echo '::error::Decrypting the encrypted IPA did not give the IPA back.'; exit 65; }
+          rm -f "$RT" "$WDA_IPA"
+          SHA="$(shasum -a 256 "$ENC" | cut -d' ' -f1)"
+          { echo "WDA_ENC_DIR=$OUT"; echo "WDA_ENC_SHA256=$SHA"; } >> "$GITHUB_ENV"
+
+      - name: Keep the encrypted IPA (artifact, 3 days)
+        if: success() && env.WDA_ENC_DIR != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phonebench-wda
+          path: ${{ env.WDA_ENC_DIR }}/WDA.ipa.enc
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Summary
+        if: success()
+        run: |
+          set -euo pipefail
+          echo "WDA.ipa.enc sha256: $WDA_ENC_SHA256"
+          echo "Runner bundle ID:   $RUNNER_BUNDLE_ID"
+          echo "WDA tag:            $WDA_TAG"
+          echo "Profile expires:    $PROFILE_EXPIRES"
+          R="$RUNNER_BUNDLE_ID"
+          XCODE="$(xcodebuild -version | sed -n 1p)"
+          # Unquoted heredoc: $VARS expand, \` is a literal backtick.
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          - Xcode: \`$XCODE\`
+          - Development profile: $PROFILE_DEVICE_COUNT device(s), expires **$PROFILE_EXPIRES** (renew before then: mode=profile, confirm=WRITE)
+          - Artifact \`phonebench-wda\` (3 days): \`WDA.ipa.enc\`, sha256 \`$WDA_ENC_SHA256\`
+
+          #### Install on Windows (go-ios 1.2.1)
+
+          Download the artifact, unzip it, then in PowerShell (OpenSSL 3, e.g. \`C:\Program Files\Git\usr\bin\openssl.exe\` from Git for Windows):
+
+          \`\`\`powershell
+          certutil -hashfile WDA.ipa.enc SHA256     # must match the sha256 above
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in WDA.ipa.enc -out WDA.ipa   # password: PHONEBENCH_ARTIFACT_PASSWORD
+          ios list                                  # the iPhone UDID
+          ios tunnel start                          # iOS 17+: in a separate administrator terminal, keep it running
+          ios image auto --udid=<UDID>              # developer disk image (Developer Mode must be on)
+          ios install --path=WDA.ipa --udid=<UDID>  # the IPA is already signed: install it as it is
+          ios apps --udid=<UDID>                    # should list $R
+          \`\`\`
+
+          \`ios ui install wda\` is not needed and does not fit here: in go-ios 1.2.1 it always re-signs with a P12 and a profile (\`--p12file\`, \`--profile\`), and the private key never leaves CI. \`phonebench install -mode signed -udid <UDID> -ipa WDA.ipa\` does the same as \`ios install\`.
+
+          #### Run WebDriverAgent
+
+          \`\`\`powershell
+          ios ui run wda --bundleid=$R --udid=<UDID> --host-port=8100
+          ios runwda --bundleid=$R --testrunnerbundleid=$R --xctestconfig=WebDriverAgentRunner.xctest --udid=<UDID>
+          phonebench run -udid <UDID> -runner $R -plan examples/inspect.json -out ./runs
+          \`\`\`
+
+          PhoneBench starts the runner itself (\`ios ui run wda\`) on a free local port for each run; stop any manual \`ios ui run\` or \`ios runwda\` first.
+          EOF
+
+      - name: Cleanup signing material
+        if: always()
+        run: |
+          set +e
+          if [[ -n "${ORIGINAL_DEFAULT_KEYCHAIN:-}" ]]; then
+            security default-keychain -d user -s "$ORIGINAL_DEFAULT_KEYCHAIN" >/dev/null 2>&1
+            security list-keychains -d user -s "$ORIGINAL_DEFAULT_KEYCHAIN" >/dev/null 2>&1
+          fi
+          [[ -n "${KEYCHAIN_NAME:-}" ]] && security delete-keychain "$KEYCHAIN_NAME" >/dev/null 2>&1
+          rm -rf "$RUNNER_TEMP/phonebench-asc" "$RUNNER_TEMP/wda-sign" "$RUNNER_TEMP/phonebench-wda-out" "$RUNNER_TEMP/wda-identities.txt" >/dev/null 2>&1
+          rm -f "$HOME/.appstoreconnect/private_keys/"AuthKey_*.p8 >/dev/null 2>&1
+          rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision >/dev/null 2>&1
+          true
