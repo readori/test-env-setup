@@ -46,7 +46,7 @@ on:
         default: '1'
         type: string
       aab_pubkey:
-        description: 'bundle only: base64 RSA public key PEM; set = encrypted 1-day .aab artifact'
+        description: 'base64 RSA public key PEM; set = encrypted 1-day artifact (bundle: .aab, verify: debug .apk)'
         required: false
         default: ''
         type: string
@@ -145,6 +145,32 @@ jobs:
             echo "- Gradle: \`${{ inputs.gradle_version }}\` · JDK 17 · runner Android SDK"
             echo '- Built `:app:assembleDebug` + `:app:testDebugUnitTest` + `:app:lintDebug` (unsigned). No bundle uploaded.'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt the debug APK for one recipient
+        if: inputs.mode == 'verify' && inputs.aab_pubkey != ''
+        working-directory: mail-android
+        shell: bash
+        env:
+          PUB: ${{ inputs.aab_pubkey }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/apk-out"
+          printf '%s' "$PUB" | base64 -d > "$RUNNER_TEMP/pub.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/pub.pem" -noout || { echo '::error::aab_pubkey is not a public key PEM'; exit 1; }
+          openssl rand 32 > "$RUNNER_TEMP/k"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256             -in "$RUNNER_TEMP/k" -out "$RUNNER_TEMP/apk-out/cfmail.key.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:"$RUNNER_TEMP/k"             -in app/build/outputs/apk/debug/app-debug.apk -out "$RUNNER_TEMP/apk-out/cfmail-debug.apk.enc"
+          rm -f "$RUNNER_TEMP/k"
+
+      - name: Upload the encrypted debug APK (1 day)
+        if: inputs.mode == 'verify' && inputs.aab_pubkey != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cfmail-debug-apk-encrypted
+          path: ${{ runner.temp }}/apk-out/
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Signed release bundle
         if: inputs.mode == 'bundle' || inputs.mode == 'internal'
