@@ -45,6 +45,8 @@
 #              stdin (values never printed): APPLE_TEAM_ID (ASC_TEAM_ID), APPLE_SIWA_KEY_ID and
 #              APPLE_SIWA_PRIVATE_KEY (the team's APNS key, checked to be the same team), and a new
 #              random BETTER_AUTH_SECRET only when the Worker has none (a rerun never rotates it).
+#              Also SHAZAM_KEY_ID + SHAZAM_PRIVATE_KEY (a Media Services key with ShazamKit, FEAT-53)
+#              when both repository secrets are set; skipped when both are empty.
 #              Uses `wrangler versions secret put`: a new Worker version, NOT deployed; the next
 #              mode deploy ships it (new versions keep the secrets).
 #
@@ -623,6 +625,8 @@ jobs:
           KEY_TEAM: ${{ secrets.APNS_TEAM_ID }}
           SIWA_KEY_ID: ${{ secrets.APNS_KEY_ID }}
           SIWA_PRIVATE_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
+          SHAZAM_KEY_ID: ${{ secrets.SHAZAM_KEY_ID }}
+          SHAZAM_PRIVATE_KEY: ${{ secrets.SHAZAM_PRIVATE_KEY }}
         run: |
           set -euo pipefail
           [[ -n "$SIWA_TEAM" && -n "$SIWA_KEY_ID" && -n "$SIWA_PRIVATE_KEY" ]] || { echo '::error::a Sign in with Apple source secret is empty'; exit 1; }
@@ -651,6 +655,15 @@ jobs:
           put APPLE_TEAM_ID "$SIWA_TEAM"
           put APPLE_SIWA_KEY_ID "$SIWA_KEY_ID"
           put APPLE_SIWA_PRIVATE_KEY "$SIWA_PRIVATE_KEY"
+          # FEAT-53 7b: ShazamKit developer tokens (Android song ID). Optional: both or neither.
+          if [[ -z "$SHAZAM_KEY_ID" && -z "$SHAZAM_PRIVATE_KEY" ]]; then
+            echo '- ShazamKit: not configured (SHAZAM_KEY_ID / SHAZAM_PRIVATE_KEY empty), skipped' | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            [[ "$SHAZAM_KEY_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo '::error::SHAZAM_KEY_ID is not a 10-character key id'; exit 1; }
+            [[ "$SHAZAM_PRIVATE_KEY" == *'BEGIN PRIVATE KEY'* ]] || { echo '::error::SHAZAM_PRIVATE_KEY is not a PKCS#8 PEM (.p8)'; exit 1; }
+            put SHAZAM_KEY_ID "$SHAZAM_KEY_ID"
+            put SHAZAM_PRIVATE_KEY "$SHAZAM_PRIVATE_KEY"
+          fi
 
       - *api_d1_helper_step
 
