@@ -1,0 +1,90 @@
+# RemoHop release tag: create the annotated tag vX.Y.Z on a commit of RemoHop's main. The tag starts
+# RemoHop's release workflow (release.yml runs on a pushed v* tag), which builds, signs and publishes
+# the release. Each version needs the owner's OK: a tag is a release.
+#
+# workflow_dispatch only, so only people with push access to this repository can start it; never
+# pull_request. The input `confirm` must repeat the tag, so a run with a mistyped form writes nothing.
+#
+# Before anything is written:
+#   - the tag matches vX.Y.Z and does not exist yet;
+#   - the commit is a full SHA that main has (main is at it or ahead of it);
+#   - every check run on the commit passed. Skipped, neutral and cancelled runs are accepted (a run is
+#     cancelled when no runner came, e.g. "mesh system setup (macos-15)"); any failure, or a run still
+#     going, refuses.
+# Then a tag object (message "RemoHop vX.Y.Z", tagger = the token's user) and refs/tags/vX.Y.Z are
+# created through the API. A ref created with a personal token starts the push workflows there; one
+# created with this run's GITHUB_TOKEN would not.
+#
+# Token: secret REMOHOP_TAG_PAT if set, else TARGET_REPO_PAT. It needs contents: write on the source
+# repository (env SOURCE_REPOSITORY); with read access only, the run stops at the write with a 403.
+#
+# Public log: the tag, the SHA, check-run counts by result and API status codes only.
+
+name: RemoHop tag
+run-name: RemoHop tag · ${{ inputs.tag }} · ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to create, e.g. v1.0.10'
+        required: true
+        type: string
+      sha:
+        description: 'Full commit SHA on main'
+        required: true
+        type: string
+      confirm:
+        description: 'Type the tag again'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remohop-tag
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPOSITORY: readori/RemoHop
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check and create the tag
+        env:
+          TAG: ${{ inputs.tag }}
+          SHA: ${{ inputs.sha }}
+          CONFIRM: ${{ inputs.confirm }}
+          GH_TOKEN: ${{ secrets.REMOHOP_TAG_PAT || secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          R="$SOURCE_REPOSITORY"
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::tag must be vX.Y.Z'; exit 64; }
+          [[ "$CONFIRM" == "$TAG" ]] || { echo '::error::confirm does not repeat the tag; nothing written'; exit 64; }
+          [[ "$SHA" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::sha must be a full 40-character commit SHA'; exit 64; }
+          [[ -n "$GH_TOKEN" ]] || { echo '::error::Missing secret REMOHOP_TAG_PAT / TARGET_REPO_PAT'; exit 78; }
+
+          if gh api "repos/$R/git/ref/tags/$TAG" > /dev/null 2>&1; then
+            echo "::error::$TAG already exists; nothing written"; exit 1
+          fi
+          st=$(gh api "repos/$R/compare/$SHA...main" --jq .status)
+          echo "main compared with $SHA: $st"
+          [[ "$st" == identical || "$st" == ahead ]] || { echo '::error::the commit is not on main; nothing written'; exit 1; }
+
+          runs=$(gh api "repos/$R/commits/$SHA/check-runs?per_page=100")
+          echo "check runs: $(jq -r '[.check_runs[]|(.conclusion // .status)]|group_by(.)|map("\(.[0]):\(length)")|join(" ")' <<<"$runs")"
+          n=$(jq '.check_runs|length' <<<"$runs")
+          bad=$(jq '[.check_runs[]|select((.conclusion // "pending") as $c|["success","skipped","neutral","cancelled"]|index($c)|not)]|length' <<<"$runs")
+          (( n > 0 )) || { echo '::error::no check runs on the commit; nothing written'; exit 1; }
+          (( bad == 0 )) || { echo "::error::$bad check run(s) failed or are still going; nothing written"; exit 1; }
+
+          obj=$(gh api -X POST "repos/$R/git/tags" -f tag="$TAG" -f message="RemoHop $TAG" -f object="$SHA" -f type=commit --jq .sha) \
+            || { echo '::error::could not create the tag object (the token needs contents: write)'; exit 1; }
+          gh api -X POST "repos/$R/git/refs" -f ref="refs/tags/$TAG" -f sha="$obj" > /dev/null \
+            || { echo '::error::could not create refs/tags (the token needs contents: write)'; exit 1; }
+          echo "created $TAG -> $SHA"
+          { echo "### RemoHop tag"; echo; echo "- \`$TAG\` -> \`$SHA\`"; echo "- release workflow: https://github.com/$R/actions/workflows/release.yml"; } >> "$GITHUB_STEP_SUMMARY"
