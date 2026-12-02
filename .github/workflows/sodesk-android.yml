@@ -446,6 +446,14 @@ jobs:
           if [[ $rc -ne 0 ]]; then
             echo '--- window focus at failure ---'
             timeout 30 "$ADB" shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | cut -c1-200 | head -n 4 || true
+            # Why the app's process went away ("Process crashed"): the crash
+            # buffer's stack trace, a native crash's signal and backtrace, or
+            # the system killing it. Lines that mention a password are left out.
+            echo '--- app process death (crash buffer, native crash, kills) ---'
+            { timeout 30 "$ADB" logcat -d -b crash 2>/dev/null || true
+              timeout 30 "$ADB" logcat -d -s 'DEBUG:F' 'libc:F' 'ActivityManager:I' 'lowmemorykiller:I' 'GoLog:E' 2>/dev/null |
+                grep -E 'remohop|signal|backtrace|#[0-9]+ pc|Abort|panic|goroutine|lowmemorykiller' || true
+            } | grep -v -i 'password' | grep -v '^--------' | cut -c1-300 | tail -n 80 || true
           fi
           if [[ $rc -ne 0 ]]; then
             grep -E 'FAILED|Tests? .*failed|What went wrong|AssertionError|Exception|timed out' "$RUNNER_TEMP/connected.log" | cut -c1-400 | head -n 40
@@ -858,6 +866,14 @@ jobs:
             timeout 30 "$ADB" logcat -d -b crash 2>/dev/null | sed -E 's#(127\.0\.0\.1:[0-9]+/)[A-Za-z0-9_=-]{16,}#\1<token>#g' | grep -v '^--------' | cut -c1-300 | tail -n 30 || true
             echo '--- window focus ---'
             timeout 30 "$ADB" shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | cut -c1-200 | head -n 4 || true
+            # Why the app's process went away ("Process crashed"): the crash
+            # buffer's stack trace, a native crash's signal and backtrace, or
+            # the system killing it. Lines that mention a password are left out.
+            echo '--- app process death (crash buffer, native crash, kills) ---'
+            { timeout 30 "$ADB" logcat -d -b crash 2>/dev/null || true
+              timeout 30 "$ADB" logcat -d -s 'DEBUG:F' 'libc:F' 'ActivityManager:I' 'lowmemorykiller:I' 'GoLog:E' 2>/dev/null |
+                grep -E 'remohop|signal|backtrace|#[0-9]+ pc|Abort|panic|goroutine|lowmemorykiller' || true
+            } | grep -v -i 'password' | grep -v '^--------' | cut -c1-300 | tail -n 80 || true
           fi
 
           # The video: container, codec, size, length; one frame per step; a contact sheet; a GIF.
