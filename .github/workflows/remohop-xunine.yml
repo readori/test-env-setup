@@ -269,7 +269,7 @@ jobs:
           }
           bridge_local() {
             local port=$1
-            echo "bridge on loopback: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$port/remohop/v1/udp" || true) (101 = ok)"
+            echo "bridge on loopback: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H "${2:-X-None}: 192.0.2.1" -H 'Origin: remohop:remohop' -H 'Sec-WebSocket-Protocol: remohop-dgram.1' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$port/remohop/v1/udp" || true) (101 = ok)"
           }
           tls_local() {
             echo "Caddy, signal.remohop.com/ on 127.0.0.1:443: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve signal.remohop.com:443:127.0.0.1 https://signal.remohop.com/ || true) (404 with a valid certificate = ok)"
@@ -336,7 +336,7 @@ jobs:
               rm -f "$WD/zz-ws.conf"; systemctl daemon-reload; systemctl restart remohop-signal; sleep 3
               echo "remohop-signal: $(systemctl is-active remohop-signal || true)"; exit 1
             fi
-            wsflags; bridge_local "$port"
+            wsflags; bridge_local "$port" "$H"
 
             open443
             install_caddy
@@ -357,7 +357,7 @@ jobs:
           ws_check() {
             CUR=$(execstart)
             wsflags
-            local L; L=$(val ws-listen); [[ -z "$L" ]] || bridge_local "${L##*:}"
+            local L; L=$(val ws-listen); [[ -z "$L" ]] || bridge_local "${L##*:}" "$(val ws-real-ip-header)"
             echo "caddy: $(systemctl is-active caddy 2>/dev/null || echo absent); on 443: $(on443)"
             tls_local
           }
@@ -392,7 +392,7 @@ jobs:
             echo "::error::TCP 443 from outside: closed or filtered. The VM's firewall was opened by this run; open TCP 443 inbound in the Oracle security list / NSG of xunine's subnet."; exit 1; fi
           c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://signal.remohop.com/); e=$?
           echo "https://signal.remohop.com/: HTTP $c, curl exit $e (want 404, exit 0: a valid certificate)"
-          w=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 5 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://signal.remohop.com/remohop/v1/udp)
+          w=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 5 -H 'Origin: remohop:remohop' -H 'Sec-WebSocket-Protocol: remohop-dgram.1' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://signal.remohop.com/remohop/v1/udp)
           echo "wss://signal.remohop.com/remohop/v1/udp upgrade: HTTP $w (want 101)"
           { echo "### xunine bridge from outside"; echo; echo "- https://signal.remohop.com/: $c (curl exit $e)"; echo "- websocket upgrade: $w"; } >> "$GITHUB_STEP_SUMMARY"
           [[ "$c" == 404 && "$e" == 0 && "$w" == 101 ]] || { echo '::error::the bridge is not served at signal.remohop.com'; exit 1; }
