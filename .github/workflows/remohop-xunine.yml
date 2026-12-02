@@ -420,7 +420,7 @@ jobs:
 
       - name: Bridge test
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           fails=0; res() { echo "$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
           echo "### Bridge test (signal.remohop.com)" >> "$GITHUB_STEP_SUMMARY"
           W="$RUNNER_TEMP/bt"; mkdir -p "$W"
@@ -431,16 +431,17 @@ jobs:
           remohop config set signal signal.remohop.com > /dev/null
           remohop doctor > "$W/d1.txt" 2>&1; remohop doctor > "$W/d2.txt" 2>&1
           pick "$W/d2.txt"
-          if grep -q 'announced by the server' "$W/d2.txt"; then res "doctor (UDP open): bridge announced by the server: yes"; else res "doctor (UDP open): bridge announced by the server: NO"; fails=1; fi
+          how=$(grep -oE 'announced by the server|the usual place for this server' "$W/d2.txt" | head -1)
+          if grep -qE '^ *over the bridge[ :].*reachable' "$W/d2.txt"; then res "doctor (UDP open): bridge reachable (${how:-configured})"; else res "doctor (UDP open): bridge NOT reachable"; fails=1; fi
 
           # 2. A host on another account, UDP open.
           PW=$(openssl rand -hex 12); echo "::add-mask::$PW"
           sudo useradd -m rhhost
-          sudo -u rhhost env REMOHOP_CONFIG_DIR=/home/rhhost/cfg remohop config set signal signal.remohop.com > /dev/null
-          sudo -u rhhost bash -c "cd /home/rhhost && REMOHOP_CONFIG_DIR=/home/rhhost/cfg nohup remohop host --listen 0.0.0.0:21190 --password '$PW' > host.log 2>&1 < /dev/null &"
+          sudo -u rhhost -H bash -c "cd ~ && export REMOHOP_CONFIG_DIR=\$HOME/cfg && remohop config set signal signal.remohop.com > cfg.log 2>&1 && (nohup remohop host --listen 0.0.0.0:21190 --password '$PW' > host.log 2>&1 < /dev/null &)"
+          echo "host started: exit $?"
           ID=
           for i in $(seq 1 40); do ID=$(sudo grep -m1 'ID:' /home/rhhost/host.log 2>/dev/null | tr -dc 0-9); [[ -n "$ID" ]] && break; sleep 1; done
-          [[ -n "$ID" ]] || { res "host registered by ID: NO"; exit 1; }
+          [[ -n "$ID" ]] || { res "host registered by ID: NO"; sudo tail -n 5 /home/rhhost/cfg.log /home/rhhost/host.log 2>&1 | cut -c1-200 | grep -vE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'; exit 1; }
           res "host registered by ID: yes"
 
           # 3. The client: fresh configuration, only the server's name, all outbound UDP dropped but DNS.
