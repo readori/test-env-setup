@@ -310,7 +310,19 @@ jobs:
             || { echo '::error::Bundle upload failed.'; exit 1; }
           BODY="$(printf '{"track":"%s","releases":[{"name":"%s (%s)","versionCodes":["%s"],"status":"%s"}]}' "$TRACK" "$VNAME" "$UP" "$UP" "$STATUS")"
           call PUT "$API/edits/$EDIT/tracks/$TRACK" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || { echo '::error::Track update failed.'; exit 1; }
-          call POST "$API/edits/$EDIT:commit" > /dev/null || { echo '::error::Commit of the Play edit failed.'; exit 1; }
+          # An app whose last update was rejected (or under managed publishing) must have its
+          # changes sent for review from Play Console: Google then refuses a plain commit and
+          # asks for changesNotSentForReview=true. Retry once with it; the draft stays a draft.
+          if ! OUT="$(call POST "$API/edits/$EDIT:commit" 2>&1 >/dev/null)"; then
+            echo "$OUT"
+            if grep -q 'changesNotSentForReview' <<<"$OUT"; then
+              call POST "$API/edits/$EDIT:commit?changesNotSentForReview=true" > /dev/null || { echo '::error::Commit of the Play edit failed.'; exit 1; }
+              echo '::notice::Committed with changesNotSentForReview=true: send the changes for review in Play Console.'
+              echo "- Play: committed without sending for review (Play Console sends it)" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo '::error::Commit of the Play edit failed.'; exit 1
+            fi
+          fi
           echo "Uploaded version code $UP to track $TRACK ($STATUS)."
           echo "- Play: version code $UP uploaded to **$TRACK** as $STATUS" >> "$GITHUB_STEP_SUMMARY"
 
@@ -598,7 +610,7 @@ jobs:
           for i, im in enumerate(imgs): print("  %d. %s" % (i+1, im.get("url","")))
           sys.exit(0 if len(imgs)==want else 1)' "$LOC" "$n" "$SUMMARY" || { echo "::error::The $LOC listing does not hold the $n uploaded screenshots."; exit 1; }
           done
-          if ! OUT="$(call POST "$API/edits/$EDIT:commit")"; then
+          if ! OUT="$(call POST "$API/edits/$EDIT:commit" 2>&1 >/dev/null)"; then
             echo "$OUT"
             # Apps under managed publishing / with rejected updates need this flag; retry once with it.
             if grep -q 'changesNotSentForReview' <<<"$OUT"; then
