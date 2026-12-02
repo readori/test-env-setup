@@ -390,9 +390,9 @@ jobs:
           set -uo pipefail
           if timeout 8 bash -c "</dev/tcp/$XUNINE_IP/443" 2>/dev/null; then echo "TCP 443 from outside: open"; else
             echo "::error::TCP 443 from outside: closed or filtered. The VM's firewall was opened by this run; open TCP 443 inbound in the Oracle security list / NSG of xunine's subnet."; exit 1; fi
-          c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://signal.remohop.com/); e=$?
+          e=0; c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://signal.remohop.com/) || e=$?
           echo "https://signal.remohop.com/: HTTP $c, curl exit $e (want 404, exit 0: a valid certificate)"
-          w=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 5 -H 'Origin: remohop:remohop' -H 'Sec-WebSocket-Protocol: remohop-dgram.1' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://signal.remohop.com/remohop/v1/udp)
+          w=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 5 -H 'Origin: remohop:remohop' -H 'Sec-WebSocket-Protocol: remohop-dgram.1' -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://signal.remohop.com/remohop/v1/udp || true)
           echo "wss://signal.remohop.com/remohop/v1/udp upgrade: HTTP $w (want 101)"
           { echo "### xunine bridge from outside"; echo; echo "- https://signal.remohop.com/: $c (curl exit $e)"; echo "- websocket upgrade: $w"; } >> "$GITHUB_STEP_SUMMARY"
           [[ "$c" == 404 && "$e" == 0 && "$w" == 101 ]] || { echo '::error::the bridge is not served at signal.remohop.com'; exit 1; }
