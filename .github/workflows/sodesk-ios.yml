@@ -33,6 +33,10 @@
 #                notes (+ committed screenshots, if any). Refuses to upload while any file still holds a
 #                TODO-REPLACE placeholder (including the website domain). Never submits for review, never
 #                releases, no binary upload. Export compliance and the App Privacy label are NOT set here.
+#   submit     : App Review for a build already on TestFlight (build_number required): waits until that build
+#                of the project's marketing version has finished processing, then fastlane deliver uploads
+#                the listing as in metadata (release_notes.txt included), attaches the build and submits the
+#                version for review with automatic release once approved. No binary upload, no signing.
 #   screenshots: Go + gomobile, then the real app on 6.9" / 6.5" iPhone and 13" iPad simulators connected to
 #                a remohop host on the runner (GatewayE2ETests/testScreenshots) -> JPEGs -> deliver (screenshots
 #                only, same no-submit flags), locales en-US and zh-Hans.
@@ -81,14 +85,14 @@ on:
         required: true
         default: 'verify'
         type: choice
-        options: [verify, profile, testflight, metadata, screenshots, capture]
+        options: [verify, profile, testflight, metadata, screenshots, capture, submit]
       ref:
         description: 'Source repository branch, tag, or SHA (not used by profile)'
         required: true
         default: 'main'
         type: string
       build_number:
-        description: 'testflight: build number (CFBundleVersion), counted per version. Empty = latest build of this version + 1 (a new version starts at 1).'
+        description: 'testflight: build number (CFBundleVersion), counted per version. Empty = latest build of this version + 1 (a new version starts at 1). submit: the TestFlight build to submit (required).'
         required: false
         default: ''
         type: string
@@ -190,7 +194,7 @@ jobs:
             MODE="$INPUT_MODE"
             DEVICES="$INPUT_DEVICES"
           fi
-          case "$MODE" in verify|profile|testflight|metadata|screenshots|capture) ;; *) echo "::error::Unsupported mode: $MODE"; exit 64 ;; esac
+          case "$MODE" in verify|profile|testflight|metadata|screenshots|capture|submit) ;; *) echo "::error::Unsupported mode: $MODE"; exit 64 ;; esac
           DEVICES="${DEVICES:-ipad13}"
           [[ "$DEVICES" =~ ^(iphone69|ipad13)(,(iphone69|ipad13))?$ ]] || { echo '::error::DEVICES must be a comma list of iphone69, ipad13.'; exit 64; }
           [[ -n "$SOURCE_REF" && "$SOURCE_REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#SOURCE_REF} -le 200 ]] || {
@@ -199,8 +203,11 @@ jobs:
           }
           [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing secret TARGET_REPO_PAT (read access to the source repository, env SOURCE_REPOSITORY).'; exit 78; }
           if [[ -n "$BUILD_NUMBER_INPUT" ]]; then
-            [[ "$MODE" == 'testflight' ]] || { echo '::error::build_number is only used by testflight mode.'; exit 64; }
+            [[ "$MODE" == 'testflight' || "$MODE" == 'submit' ]] || { echo '::error::build_number is only used by testflight and submit modes.'; exit 64; }
             [[ "$BUILD_NUMBER_INPUT" =~ ^[1-9][0-9]{0,8}$ ]] || { echo '::error::build_number must be a whole number.'; exit 64; }
+          fi
+          if [[ "$MODE" == 'submit' && -z "$BUILD_NUMBER_INPUT" ]]; then
+            echo '::error::submit mode needs build_number: the TestFlight build to send for review.'; exit 64
           fi
           if [[ "$MODE" == 'profile' && "$CONFIRM" != 'WRITE' ]]; then
             echo '::error::profile mode writes to the shared Match repo: set confirm=WRITE.'; exit 64
@@ -260,7 +267,7 @@ jobs:
       # metadata mode: the listing files must be complete and free of placeholders before any
       # credential is touched. Prints file names and problems only, never file contents.
       - name: Check App Store listing files
-        if: steps.layout.outputs.ready == 'true' && env.MODE == 'metadata'
+        if: steps.layout.outputs.ready == 'true' && (env.MODE == 'metadata' || env.MODE == 'submit')
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}/mobile/ios/fastlane
         run: |
           set -euo pipefail
@@ -276,6 +283,13 @@ jobs:
                   problems.append(f'missing file: {path}')
                   return None
           limits = {'name': 30, 'subtitle': 30, 'description': 4000, 'keywords': 100, 'promotional_text': 170}
+          # What's New: optional for metadata, required for submit (a new version needs it).
+          for loc in ('en-US', 'zh-Hans'):
+              rp = f'{root}/{loc}/release_notes.txt'
+              if os.path.exists(rp) or os.environ.get('MODE') == 'submit':
+                  v = read(rp)
+                  if v is not None and 'TODO-REPLACE' not in v and (not v or len(v) > 4000):
+                      problems.append(f'{rp}: must be 1..4000 characters (is {len(v)})')
           for loc in ('en-US', 'zh-Hans'):
               for field, limit in limits.items():
                   v = read(f'{root}/{loc}/{field}.txt')
@@ -357,7 +371,7 @@ jobs:
           xcodebuild -version
 
       - name: Set up Go (version from go.mod)
-        if: steps.layout.outputs.ready == 'true' && env.MODE != 'metadata'
+        if: steps.layout.outputs.ready == 'true' && env.MODE != 'metadata' && env.MODE != 'submit'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ${{ env.PRIVATE_SOURCE_PATH }}/go.mod
@@ -373,7 +387,7 @@ jobs:
           (cd mobile && go test -count=1 ./... 2>&1 | cut -c1-2000 | tail -n 50)
 
       - name: gomobile bind (Remohopcore.xcframework)
-        if: steps.layout.outputs.ready == 'true' && env.MODE != 'metadata'
+        if: steps.layout.outputs.ready == 'true' && env.MODE != 'metadata' && env.MODE != 'submit'
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
         run: |
           set -euo pipefail
@@ -1026,7 +1040,7 @@ jobs:
       # Uses the API key only. Never submits for review, never releases, never uploads a binary, shows no
       # HTML preview. Only error lines are printed: the review contact details are in the files.
       - name: Check the App Store Connect app
-        if: env.MODE == 'metadata' || env.MODE == 'screenshots'
+        if: env.MODE == 'metadata' || env.MODE == 'screenshots' || env.MODE == 'submit'
         run: |
           set -euo pipefail
           ruby - <<'RUBY'
@@ -1083,6 +1097,59 @@ jobs:
           echo "Listing uploaded for version $VERSION: name, subtitle, description, keywords, promotional text, URLs, copyright, categories (age rating and review contact: in App Store Connect)."
           echo "- App Store listing text and categories uploaded for version \`$VERSION\` (not submitted). Age rating and review contact: App Store Connect." >> "$GITHUB_STEP_SUMMARY"
           [[ "$SHOTS" == 'true' ]] || echo '- Committed screenshots uploaded.' >> "$GITHUB_STEP_SUMMARY"
+
+      # ---- submit mode: App Review for a TestFlight build, released automatically once approved ----
+      - name: Submit for App Review (deliver)
+        if: env.MODE == 'submit' && steps.layout.outputs.ready == 'true'
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}/mobile/ios
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/.*MARKETING_VERSION = \([0-9][0-9.]*\);.*/\1/p' RemoHop.xcodeproj/project.pbxproj | head -n 1)"
+          [[ -n "$VERSION" ]] || { echo '::error::MARKETING_VERSION not found in the project.'; exit 65; }
+          BUILD="$BUILD_NUMBER_INPUT"
+          # Wait (up to an hour) until the build has finished processing in App Store Connect.
+          VERSION="$VERSION" BUILD="$BUILD" ruby - <<'RUBY'
+          require 'spaceship'
+          require 'json'
+          k = JSON.parse(File.read(ENV.fetch('ASC_API_KEY_JSON')))
+          Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(key_id: k['key_id'], issuer_id: k['issuer_id'], key: k['key'])
+          app = Spaceship::ConnectAPI::App.find(ENV.fetch('EXPECTED_BUNDLE_ID'))
+          v, b = ENV.fetch('VERSION'), ENV.fetch('BUILD')
+          deadline = Time.now + 3600
+          last = nil
+          loop do
+            build = Spaceship::ConnectAPI::Build.all(app_id: app.id, version: v, build_number: b).first
+            state = build&.processing_state
+            puts "Build #{v} (#{b}): #{state || 'not in App Store Connect yet'}" if state != last
+            last = state
+            break if state == 'VALID'
+            abort "::error::Build #{v} (#{b}) processing ended #{state}." if %w[FAILED INVALID].include?(state)
+            abort "::error::Build #{v} (#{b}) was not ready within an hour; rerun submit later." if Time.now > deadline
+            sleep 60
+          end
+          RUBY
+          D="$RUNNER_TEMP/remohop-deliver"; rm -rf "$D"; mkdir -p "$D/metadata" "$D/screenshots"
+          cp -R fastlane/metadata/. "$D/metadata/"
+          LOG="$RUNNER_TEMP/deliver-submit.log"
+          cd "$D"
+          set +e
+          fastlane deliver --api_key_path "$ASC_API_KEY_JSON" --app_identifier "$EXPECTED_BUNDLE_ID" --app_version "$VERSION" \
+            --build_number "$BUILD" --metadata_path "$D/metadata" --screenshots_path "$D/screenshots" \
+            --skip_binary_upload true --skip_screenshots true --skip_metadata false \
+            --submit_for_review true --automatic_release true --force true --run_precheck_before_submit false \
+            --submission_information '{"add_id_info_uses_idfa": false}' \
+            > "$LOG" 2>&1
+          st=$?
+          set -e
+          if [[ "$st" -ne 0 ]]; then
+            grep -E '\[!\]|rror|nvalid|nable to|annot|ejected|ould not|not found|ITC|ENTITY|issing|equired' "$LOG" | grep -viE '@|phone|password|demo' | cut -c1-300 | sort -u | head -n 40 || true
+            echo '--- last fastlane steps ---'
+            grep -E '^\[[0-9:]+\]: ' "$LOG" | grep -viE '@|phone|password|demo|key' | cut -c1-200 | tail -n 25 || true
+            echo "::error::fastlane deliver (submit) failed (exit $st). Nothing may have been submitted; see the lines above."
+            exit 1
+          fi
+          echo "Submitted $VERSION ($BUILD) for App Review; it is released automatically once approved."
+          echo "- Submitted \`$EXPECTED_BUNDLE_ID\` $VERSION ($BUILD) for App Review, with automatic release after approval." >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload generated screenshots (deliver)
         if: env.MODE == 'screenshots'
