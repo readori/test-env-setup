@@ -10,6 +10,30 @@
 #             unit with flags otherwise unchanged, then run the checks. Refuses unless remohop-signal
 #             exists on the machine.
 #   check   : the panel checks only (healthz, Cloudflare-ray 403, loopback-only listener) and unit state.
+#   ws-bridge : the websocket bridge for networks without UDP (request R-signal-ws, owner's OK
+#             2026-12-01/02). First `upgrade` to `version`, then:
+#               - remohop-signal gets a second drop-in (zz-ws.conf) that appends to its current ExecStart
+#                 only what is missing of --ws-listen 127.0.0.1:8080, --ws-real-ip-header CF-Connecting-IP
+#                 and --ws-url wss://signal.remohop.com/remohop/v1/udp (other flags, --relay included,
+#                 unchanged). If remohop-signal does not come back, the drop-in is removed again.
+#               - Caddy from its official package repository terminates TLS for signal.remohop.com on
+#                 TCP 443 (certificate by TLS-ALPN, renewed by Caddy) and passes only /remohop/v1/udp to
+#                 the bridge on loopback, replacing any client-sent real-IP header; everything else 404.
+#               - TCP 443 is opened in the VM's firewall (firewalld, ufw or iptables before its REJECT
+#                 rule, persisted). The Oracle security list cannot be changed from here: if 443 stays
+#                 closed from outside, the run says so.
+#             Refuses: signal.remohop.com not DNS-only to xunine, something other than Caddy on 443,
+#             an existing Caddyfile of someone else's, a bridge with its own TLS or another path/URL.
+#   ws-check  : only the checks of ws-bridge (from outside and the bridge test below); changes nothing.
+#   ws-rollback : remove zz-ws.conf, put /usr/local/bin/remohop.bak-<version> back, restart every
+#             remohop unit. Caddy stays (it answers 404/502 only).
+#
+# After ws-bridge and ws-check, the job `bridge-test` runs on another runner with the release
+# `version`: `remohop doctor` (UDP open) must report the bridge "announced by the server"; then a
+# host (another user, UDP open) registers by ID, and a client with a fresh configuration, only
+# `signal signal.remohop.com` set and all its outbound UDP dropped (iptables owner rule, DNS kept),
+# connects to it by ID. It reports the time to the first reply and the path. The host password is
+# random per run and masked.
 #
 # key_source:
 #   xunine : secret XUNINE_SSH_REMOHOP, direct SSH to xunine's public address.
@@ -28,10 +52,10 @@ on:
     inputs:
       mode:
         type: choice
-        options: [probe, upgrade, check, panel-env]
+        options: [probe, upgrade, check, panel-env, ws-bridge, ws-check, ws-rollback]
         default: probe
       version:
-        description: 'Release tag, e.g. v1.0.8 (upgrade)'
+        description: 'Release tag, e.g. v1.0.10 (upgrade, ws-bridge, ws-check); ws-rollback: the version to put back'
         required: false
         default: 'v1.0.8'
         type: string
@@ -131,6 +155,14 @@ jobs:
           else r=other; fi
           echo "::error::SSH login failed: $r"; exit 1
 
+      - name: signal.remohop.com is DNS-only to xunine (ws-bridge)
+        if: inputs.mode == 'ws-bridge' || inputs.mode == 'ws-check'
+        run: |
+          set -euo pipefail
+          a=$(getent ahostsv4 signal.remohop.com | awk '{print $1}' | sort -u | tr '\n' ' ')
+          if [[ "$a" == "$XUNINE_IP " ]]; then echo "signal.remohop.com -> xunine only: yes"; else
+            echo "::error::signal.remohop.com does not resolve to xunine alone (Cloudflare proxy on?); nothing changed"; exit 1; fi
+
       - name: Write the panel env file (panel-env)
         if: inputs.mode == 'panel-env'
         env:
@@ -186,44 +218,247 @@ jobs:
               echo "remohop-signal: $(systemctl is-active remohop-signal)"
               checks; exit 0 ;;
           esac
-          # --- upgrade ---
-          systemctl cat remohop-signal > /dev/null 2>&1 || { echo "no remohop-signal unit here; refusing to upgrade"; exit 1; }
-          case "$(uname -m)" in x86_64) A=amd64;; aarch64) A=arm64;; *) echo "unsupported arch"; exit 1;; esac
-          W=$(mktemp -d); cd "$W"
-          base="https://github.com/readori/RemoHop/releases/download/$VERSION"
-          curl -fsSLO "$base/remohop_linux_${A}.tar.gz"; curl -fsSLO "$base/SHA256SUMS"
-          sha256sum --ignore-missing -c SHA256SUMS
-          tar xzf "remohop_linux_${A}.tar.gz" remohop
-          NEW=$(./remohop version 2>/dev/null | head -1)
-          OLDV=$(/usr/local/bin/remohop version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
-          if [[ -n "$OLDV" && "$OLDV" != "$VERSION" && ! -e "/usr/local/bin/remohop.bak-$OLDV" ]]; then
-            cp -p /usr/local/bin/remohop "/usr/local/bin/remohop.bak-$OLDV"; echo "backup: remohop.bak-$OLDV"
-          fi
-          install -m 0755 -o root -g root remohop /usr/local/bin/remohop
-          echo "installed: $NEW"
-          D=/etc/systemd/system/remohop-signal.service.d
-          if [[ ! -f $D/zz-panel.conf ]]; then
-            OLD=$(systemctl cat remohop-signal | grep '^ExecStart=.' | tail -1 | cut -d= -f2-)
-            [[ -n "$OLD" ]] || { echo "no ExecStart found for remohop-signal"; exit 1; }
-            if grep -q -- '--panel' <<<"$OLD"; then echo "ExecStart already has --panel; drop-in not added"; else
-              install -d -m 0755 "$D"
-              printf '[Service]\nEnvironmentFile=-/etc/remohop/remohop-signal-panel.env\nExecStart=\nExecStart=%s --panel 127.0.0.1:8810\n' "$OLD" > "$D/zz-panel.conf"
-              echo "panel drop-in: added (ExecStart kept, --panel 127.0.0.1:8810 appended)"
+          upgrade() {
+            systemctl cat remohop-signal > /dev/null 2>&1 || { echo "no remohop-signal unit here; refusing to upgrade"; exit 1; }
+            case "$(uname -m)" in x86_64) A=amd64;; aarch64) A=arm64;; *) echo "unsupported arch"; exit 1;; esac
+            W=$(mktemp -d); cd "$W"
+            base="https://github.com/readori/RemoHop/releases/download/$VERSION"
+            curl -fsSLO "$base/remohop_linux_${A}.tar.gz"; curl -fsSLO "$base/SHA256SUMS"
+            sha256sum --ignore-missing -c SHA256SUMS
+            tar xzf "remohop_linux_${A}.tar.gz" remohop
+            NEW=$(./remohop version 2>/dev/null | head -1)
+            OLDV=$(/usr/local/bin/remohop version 2>/dev/null | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' | head -1 || true)
+            if [[ -n "$OLDV" && "$OLDV" != "$VERSION" && ! -e "/usr/local/bin/remohop.bak-$OLDV" ]]; then
+              cp -p /usr/local/bin/remohop "/usr/local/bin/remohop.bak-$OLDV"; echo "backup: remohop.bak-$OLDV"
             fi
-          fi
-          install -d -m 0755 /etc/remohop
-          [[ -e /etc/remohop/remohop-signal-panel.env ]] || install -m 600 -o root /dev/null /etc/remohop/remohop-signal-panel.env
-          systemctl daemon-reload
-          systemctl restart $(units)
-          sleep 5
-          echo "after restart:"; state
-          echo "remohop: $(/usr/local/bin/remohop version 2>/dev/null | head -1)"
-          checks
-          rm -rf "$W"
-          bad=0; for u in $(units); do systemctl is-active -q "$u" || bad=1; done
-          [[ $bad == 0 ]] || { echo "a remohop unit is not active"; exit 1; }
+            install -m 0755 -o root -g root remohop /usr/local/bin/remohop
+            echo "installed: $NEW"
+            D=/etc/systemd/system/remohop-signal.service.d
+            if [[ ! -f $D/zz-panel.conf ]]; then
+              OLD=$(systemctl cat remohop-signal | grep '^ExecStart=.' | tail -1 | cut -d= -f2-)
+              [[ -n "$OLD" ]] || { echo "no ExecStart found for remohop-signal"; exit 1; }
+              if grep -q -- '--panel' <<<"$OLD"; then echo "ExecStart already has --panel; drop-in not added"; else
+                install -d -m 0755 "$D"
+                printf '[Service]\nEnvironmentFile=-/etc/remohop/remohop-signal-panel.env\nExecStart=\nExecStart=%s --panel 127.0.0.1:8810\n' "$OLD" > "$D/zz-panel.conf"
+                echo "panel drop-in: added (ExecStart kept, --panel 127.0.0.1:8810 appended)"
+              fi
+            fi
+            install -d -m 0755 /etc/remohop
+            [[ -e /etc/remohop/remohop-signal-panel.env ]] || install -m 600 -o root /dev/null /etc/remohop/remohop-signal-panel.env
+            systemctl daemon-reload
+            systemctl restart $(units)
+            sleep 5
+            echo "after restart:"; state
+            echo "remohop: $(/usr/local/bin/remohop version 2>/dev/null | head -1)"
+            checks
+            cd /; rm -rf "$W"
+            allup || { echo "a remohop unit is not active"; exit 1; }
+          }
+          allup() { local bad=0; for u in $(units); do systemctl is-active -q "$u" || bad=1; done; return $bad; }
+
+          # --- websocket bridge ---
+          WSURL=wss://signal.remohop.com/remohop/v1/udp
+          WD=/etc/systemd/system/remohop-signal.service.d
+          execstart() { systemctl cat remohop-signal | grep '^ExecStart=.' | tail -1 | cut -d= -f2-; }
+          has() { grep -qE -- "(^| )--$1([= ]|$)" <<<"$CUR"; }
+          val() { { grep -oE -- "(^| )--$1(=| +)[^ ]+" <<<"$CUR" || true; } | head -1 | sed -E "s/^ ?--$1(=| +)//"; }
+          yn() { if "$@"; then echo yes; else echo no; fi; }
+          wsflags() {
+            CUR=$(execstart)
+            echo "remohop-signal flags: relay=$(yn has relay) ws-listen=$(yn has ws-listen) ws-real-ip-header=$(yn has ws-real-ip-header) ws-url=$([[ "$(val ws-url)" == "$WSURL" ]] && echo "$WSURL" || (has ws-url && echo other || echo no))"
+          }
+          bridge_local() {
+            local port=$1
+            echo "bridge on loopback: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 3 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' "http://127.0.0.1:$port/remohop/v1/udp" || true) (101 = ok)"
+          }
+          tls_local() {
+            echo "Caddy, signal.remohop.com/ on 127.0.0.1:443: HTTP $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve signal.remohop.com:443:127.0.0.1 https://signal.remohop.com/ || true) (404 with a valid certificate = ok)"
+          }
+          on443() { { ss -ltnpH 'sport = :443' | grep -oE 'users:\(\("[^"]+' || true; } | sed 's/users:(("//' | sort -u | tr '\n' ' '; }
+          open443() {
+            if systemctl is-active -q firewalld 2>/dev/null; then
+              firewall-cmd -q --permanent --add-service=https && firewall-cmd -q --reload; echo "firewalld: https allowed (permanent)"; return
+            fi
+            if command -v ufw > /dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+              ufw allow 443/tcp > /dev/null; echo "ufw: 443/tcp allowed"; return
+            fi
+            if iptables -C INPUT -p tcp -m state --state NEW --dport 443 -j ACCEPT 2>/dev/null; then
+              echo "iptables: 443 already allowed"
+            else
+              n=$(iptables -L INPUT --line-numbers -n | awk '$2=="REJECT"{print $1; exit}')
+              iptables -I INPUT "${n:-1}" -p tcp -m state --state NEW --dport 443 -j ACCEPT
+              echo "iptables: 443 allowed (inserted at ${n:-1}, before the REJECT rule)"
+            fi
+            if command -v netfilter-persistent > /dev/null; then netfilter-persistent save > /dev/null 2>&1 && echo "iptables: saved (netfilter-persistent)"
+            elif [[ -d /etc/iptables ]]; then iptables-save > /etc/iptables/rules.v4 && echo "iptables: saved (/etc/iptables/rules.v4)"
+            else echo "iptables: NOT persisted (no netfilter-persistent)"; fi
+          }
+          install_caddy() {
+            if command -v caddy > /dev/null; then echo "caddy: present ($(caddy version | awk '{print $1}'))"; return; fi
+            if command -v apt-get > /dev/null; then
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get install -y -qq curl gpg ca-certificates > /dev/null
+              curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/gpg.key | gpg --batch --yes --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
+              curl -1sLf https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt > /etc/apt/sources.list.d/caddy-stable.list
+              chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
+              apt-get update -qq > /dev/null; apt-get install -y -qq caddy > /dev/null
+            elif command -v dnf > /dev/null; then
+              dnf install -y -q 'dnf-command(copr)' > /dev/null; dnf copr enable -y -q @caddy/caddy > /dev/null; dnf install -y -q caddy > /dev/null
+            else echo "no apt-get or dnf; cannot install Caddy"; exit 1; fi
+            echo "caddy: installed ($(caddy version | awk '{print $1}'))"
+          }
+          ws_bridge() {
+            install -d -m 0755 "$WD"
+            rm -f "$WD/zz-ws.conf"; systemctl daemon-reload
+            CUR=$(execstart)
+            [[ -n "$CUR" ]] || { echo "no ExecStart found for remohop-signal"; exit 1; }
+            has ws-tls-cert && { echo "the bridge serves its own TLS (--ws-tls-cert); refusing to put Caddy in front"; exit 1; }
+            local p; p=$(val ws-path); [[ -z "$p" || "$p" == /remohop/v1/udp ]] || { echo "--ws-path is not /remohop/v1/udp; refusing"; exit 1; }
+            local add="" L H U port
+            L=$(val ws-listen); if [[ -z "$L" ]]; then L=127.0.0.1:8080; add+=" --ws-listen $L"; fi
+            port=${L##*:}
+            [[ "$port" =~ ^[0-9]+$ && "$port" != 443 && "$port" != 80 ]] || { echo "the bridge's own port is not usable behind Caddy; refusing"; exit 1; }
+            H=$(val ws-real-ip-header); if [[ -z "$H" ]]; then H=CF-Connecting-IP; add+=" --ws-real-ip-header $H"; fi
+            U=$(val ws-url); if [[ -z "$U" ]]; then add+=" --ws-url $WSURL"; elif [[ "$U" != "$WSURL" ]]; then echo "--ws-url is set to another URL; refusing"; exit 1; fi
+            local who; who=$(on443)
+            [[ -z "$who" || "$who" == "caddy " ]] || { echo "TCP 443 is taken by: $who; refusing"; exit 1; }
+            if [[ -f /etc/caddy/Caddyfile ]] && ! grep -q '^signal.remohop.com {' /etc/caddy/Caddyfile && ! grep -q '/usr/share/caddy' /etc/caddy/Caddyfile; then
+              echo "/etc/caddy/Caddyfile has a configuration of its own; refusing to replace it"; exit 1
+            fi
+
+            if [[ -n "$add" ]]; then
+              printf '[Service]\nExecStart=\nExecStart=%s%s\n' "$CUR" "$add" > "$WD/zz-ws.conf"
+              echo "ws drop-in: added (ExecStart kept,$add appended)"
+            else echo "ws drop-in: not needed (flags already there)"; fi
+            systemctl daemon-reload; systemctl restart remohop-signal; sleep 4
+            if ! systemctl is-active -q remohop-signal; then
+              echo "remohop-signal did not start with the bridge flags; removing the drop-in"
+              rm -f "$WD/zz-ws.conf"; systemctl daemon-reload; systemctl restart remohop-signal; sleep 3
+              echo "remohop-signal: $(systemctl is-active remohop-signal || true)"; exit 1
+            fi
+            wsflags; bridge_local "$port"
+
+            open443
+            install_caddy
+            install -d -m 0755 /etc/caddy
+            [[ ! -f /etc/caddy/Caddyfile ]] || grep -q '^signal.remohop.com {' /etc/caddy/Caddyfile || cp -p /etc/caddy/Caddyfile /etc/caddy/Caddyfile.package
+            printf 'signal.remohop.com {\n\thandle /remohop/v1/udp {\n\t\treverse_proxy 127.0.0.1:%s {\n\t\t\theader_up %s {remote_host}\n\t\t}\n\t}\n\thandle {\n\t\trespond 404\n\t}\n}\n' "$port" "$H" > /etc/caddy/Caddyfile.new
+            caddy validate --config /etc/caddy/Caddyfile.new --adapter caddyfile > /dev/null 2>&1 || { echo "the new Caddyfile does not validate; Caddy unchanged"; rm -f /etc/caddy/Caddyfile.new; exit 1; }
+            mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
+            systemctl enable -q caddy; systemctl reload-or-restart caddy
+            echo "caddy: $(systemctl is-active caddy || true); on 443: $(on443)"
+            for i in $(seq 1 24); do
+              [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 --resolve signal.remohop.com:443:127.0.0.1 https://signal.remohop.com/ || true)" == 404 ]] && break
+              sleep 5
+            done
+            tls_local
+            journalctl -u caddy --since '-4 min' --no-pager 2>/dev/null | grep -oE '"(msg|error)":"[^"]{0,200}' | grep -iE 'certificate obtained|error|fail' | tail -4 | sed 's/^/caddy log: /' || true
+          }
+          ws_check() {
+            CUR=$(execstart)
+            wsflags
+            local L; L=$(val ws-listen); [[ -z "$L" ]] || bridge_local "${L##*:}"
+            echo "caddy: $(systemctl is-active caddy 2>/dev/null || echo absent); on 443: $(on443)"
+            tls_local
+          }
+          ws_rollback() {
+            local bak="/usr/local/bin/remohop.bak-$VERSION"
+            [[ -x "$bak" ]] || { echo "no remohop.bak-$VERSION on the machine; nothing changed"; exit 1; }
+            rm -f "$WD/zz-ws.conf"
+            install -m 0755 -o root -g root "$bak" /usr/local/bin/remohop
+            systemctl daemon-reload; systemctl restart $(units); sleep 5
+            echo "rolled back to: $(/usr/local/bin/remohop version 2>/dev/null | head -1); ws drop-in removed"
+            echo "after restart:"; state; CUR=$(execstart); wsflags
+            allup || { echo "a remohop unit is not active"; exit 1; }
+          }
+
+          case "$MODE" in
+            upgrade) upgrade ;;
+            ws-bridge) upgrade; ws_bridge; allup || { echo "a remohop unit is not active"; exit 1; } ;;
+            ws-check) ws_check ;;
+            ws-rollback) ws_rollback ;;
+          esac
           REMOTE
 
       - name: Clean up
         if: always()
         run: rm -rf "$RUNNER_TEMP/ssh"
+
+      - name: From outside (ws-bridge, ws-check)
+        if: inputs.mode == 'ws-bridge' || inputs.mode == 'ws-check'
+        run: |
+          set -uo pipefail
+          if timeout 8 bash -c "</dev/tcp/$XUNINE_IP/443" 2>/dev/null; then echo "TCP 443 from outside: open"; else
+            echo "::error::TCP 443 from outside: closed or filtered. The VM's firewall was opened by this run; open TCP 443 inbound in the Oracle security list / NSG of xunine's subnet."; exit 1; fi
+          c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 https://signal.remohop.com/); e=$?
+          echo "https://signal.remohop.com/: HTTP $c, curl exit $e (want 404, exit 0: a valid certificate)"
+          w=$(curl -s --http1.1 -o /dev/null -w '%{http_code}' --max-time 5 -H 'Connection: Upgrade' -H 'Upgrade: websocket' -H 'Sec-WebSocket-Version: 13' -H 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==' https://signal.remohop.com/remohop/v1/udp)
+          echo "wss://signal.remohop.com/remohop/v1/udp upgrade: HTTP $w (want 101)"
+          { echo "### xunine bridge from outside"; echo; echo "- https://signal.remohop.com/: $c (curl exit $e)"; echo "- websocket upgrade: $w"; } >> "$GITHUB_STEP_SUMMARY"
+          [[ "$c" == 404 && "$e" == 0 && "$w" == 101 ]] || { echo '::error::the bridge is not served at signal.remohop.com'; exit 1; }
+
+  bridge-test:
+    name: by ID with UDP blocked
+    needs: xunine
+    if: inputs.mode == 'ws-bridge' || inputs.mode == 'ws-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: The release's remohop
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::version must be vX.Y.Z'; exit 64; }
+          cd "$RUNNER_TEMP"
+          base="https://github.com/readori/RemoHop/releases/download/$VERSION"
+          curl -fsSLO "$base/remohop_linux_amd64.tar.gz"; curl -fsSLO "$base/SHA256SUMS"
+          sha256sum --ignore-missing -c SHA256SUMS
+          tar xzf remohop_linux_amd64.tar.gz remohop
+          sudo install -m 0755 remohop /usr/local/bin/remohop
+          echo "remohop: $(remohop version | head -1)"
+
+      - name: Bridge test
+        run: |
+          set -uo pipefail
+          fails=0; res() { echo "$1"; echo "- $1" >> "$GITHUB_STEP_SUMMARY"; }
+          echo "### Bridge test (signal.remohop.com)" >> "$GITHUB_STEP_SUMMARY"
+          W="$RUNNER_TEMP/bt"; mkdir -p "$W"
+          pick() { grep -E '^ *(server|bridge|over the bridge|over UDP)[ :]' "$1" | sed -E 's/  +/ /g' | cut -c1-160; }
+
+          # 1. UDP open: the server announces its bridge.
+          export REMOHOP_CONFIG_DIR="$W/doc"
+          remohop config set signal signal.remohop.com > /dev/null
+          remohop doctor > "$W/d1.txt" 2>&1; remohop doctor > "$W/d2.txt" 2>&1
+          pick "$W/d2.txt"
+          if grep -q 'announced by the server' "$W/d2.txt"; then res "doctor (UDP open): bridge announced by the server: yes"; else res "doctor (UDP open): bridge announced by the server: NO"; fails=1; fi
+
+          # 2. A host on another account, UDP open.
+          PW=$(openssl rand -hex 12); echo "::add-mask::$PW"
+          sudo useradd -m rhhost
+          sudo -u rhhost env REMOHOP_CONFIG_DIR=/home/rhhost/cfg remohop config set signal signal.remohop.com > /dev/null
+          sudo -u rhhost bash -c "cd /home/rhhost && REMOHOP_CONFIG_DIR=/home/rhhost/cfg nohup remohop host --listen 0.0.0.0:21190 --password '$PW' > host.log 2>&1 < /dev/null &"
+          ID=
+          for i in $(seq 1 40); do ID=$(sudo grep -m1 'ID:' /home/rhhost/host.log 2>/dev/null | tr -dc 0-9); [[ -n "$ID" ]] && break; sleep 1; done
+          [[ -n "$ID" ]] || { res "host registered by ID: NO"; exit 1; }
+          res "host registered by ID: yes"
+
+          # 3. The client: fresh configuration, only the server's name, all outbound UDP dropped but DNS.
+          uid=$(id -u)
+          for t in iptables ip6tables; do sudo $t -I OUTPUT -p udp -m owner --uid-owner "$uid" ! --dport 53 -j DROP; done
+          export REMOHOP_CONFIG_DIR="$W/cli"
+          remohop config set signal signal.remohop.com > /dev/null
+          remohop doctor > "$W/d3.txt" 2>&1; pick "$W/d3.txt"
+          if grep -qE '^ *over UDP[ :].*no answer' "$W/d3.txt"; then res "UDP really blocked for the client: yes"; else res "UDP really blocked for the client: NO (test not valid)"; fails=1; fi
+          t0=$(date +%s%N)
+          REMOHOP_PASSWORD="$PW" timeout 120 remohop "$ID" ping -c 1 > "$W/ping.txt" 2>&1; code=$?
+          ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+          path=$(grep -m1 -oE 'over [a-z]+ path' "$W/ping.txt" || true)
+          if grep -q 'reply from' "$W/ping.txt"; then res "by ID without UDP: connected, first reply after ${ms} ms ($path)"; else
+            res "by ID without UDP: NOT connected (exit $code, ${ms} ms)"; tail -n 5 "$W/ping.txt" | cut -c1-200 | grep -vE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+' || true; fails=1; fi
+          code=0; REMOHOP_CONFIG_DIR="$W/bad" REMOHOP_PASSWORD=wrong-password-1 timeout 60 remohop "$ID" ping -c 1 > "$W/bad.txt" 2>&1 || code=$?
+          if [[ $code != 0 ]]; then res "wrong password refused (exit $code)"; else res "wrong password ACCEPTED"; fails=1; fi
+
+          for t in iptables ip6tables; do sudo $t -D OUTPUT -p udp -m owner --uid-owner "$uid" ! --dport 53 -j DROP || true; done
+          sudo pkill -u rhhost remohop || true
+          exit $fails
