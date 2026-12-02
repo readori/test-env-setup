@@ -32,6 +32,12 @@
 #            shown; animations on), checked with ffprobe, with one frame per step (PNG, OCR'd into the
 #            log), a contact sheet and a GIF preview, kept as the artifact remohop-fgs-demo-video.
 #            true = after the instrumented tests, only = instead of them (with SCREENSHOTS too).
+#   a11y video (request key A11Y_VIDEO=true|only): the Google Play demo video of the accessibility
+#            service's prominent disclosure, on the same emulator: A11yDemoTest opens the app,
+#            Settings -> This device -> Control, shows the disclosure in full, that Back and a tap
+#            outside do not dismiss it, Agree, Android's accessibility settings, the service's
+#            switch and the system's own dialog, Allow, and back in the app. No host is needed.
+#            Kept as the artifact remohop-a11y-demo-video (MP4, GIF preview, a frame per step).
 #
 # No signing, no Play credentials, no keystore. The APK stays on the runner; the only artifacts are
 # the screenshots of SCREENSHOTS mode and the video of FGS_VIDEO mode (the app's screens with the
@@ -47,6 +53,7 @@
 #   EMULATOR=true     # optional; true (default) or false
 #   SCREENSHOTS=false # optional; false (default), true (instrumented tests, then screenshots) or only
 #   FGS_VIDEO=false   # optional; false (default), true (instrumented tests, then the FGS demo video) or only
+#   A11Y_VIDEO=false  # optional; false (default), true (instrumented tests, then the accessibility demo video) or only
 #
 # Safety rules (public repo, public logs): no pull_request triggers; third-party actions pinned
 # to commit SHAs; TARGET_REPO_PAT is used only by the checkout step and not persisted; build and
@@ -85,6 +92,12 @@ on:
         options: ['false', 'true', 'only']
       fgs_video:
         description: 'Google Play foreground-service demo video as an artifact: false, true (after the tests) or only (instead of them)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true', 'only']
+      a11y_video:
+        description: 'Google Play accessibility-disclosure demo video as an artifact: false, true (after the tests) or only (instead of them)'
         required: false
         default: 'false'
         type: choice
@@ -139,6 +152,7 @@ jobs:
           INPUT_EMULATOR: ${{ inputs.emulator }}
           INPUT_SCREENSHOTS: ${{ inputs.screenshots }}
           INPUT_FGS_VIDEO: ${{ inputs.fgs_video }}
+          INPUT_A11Y_VIDEO: ${{ inputs.a11y_video }}
           REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/sodesk-android.env
         run: |
           set -euo pipefail
@@ -152,16 +166,19 @@ jobs:
             EMULATOR="${EMULATOR:-true}"
             SCREENSHOTS="$(sed -n 's/^SCREENSHOTS=//p' "$REQ" | head -n 1 | tr -d '\r')"
             FGS_VIDEO="$(sed -n 's/^FGS_VIDEO=//p' "$REQ" | head -n 1 | tr -d '\r')"
+            A11Y_VIDEO="$(sed -n 's/^A11Y_VIDEO=//p' "$REQ" | head -n 1 | tr -d '\r')"
             MODE=verify
           else
             SOURCE_REF="$INPUT_REF"
             EMULATOR="$INPUT_EMULATOR"
             SCREENSHOTS="$INPUT_SCREENSHOTS"
             FGS_VIDEO="$INPUT_FGS_VIDEO"
+            A11Y_VIDEO="$INPUT_A11Y_VIDEO"
             MODE="$INPUT_MODE"
           fi
           SCREENSHOTS="${SCREENSHOTS:-false}"
           FGS_VIDEO="${FGS_VIDEO:-false}"
+          A11Y_VIDEO="${A11Y_VIDEO:-false}"
           [[ "$MODE" == 'verify' ]] || { echo "::error::Unsupported mode: $MODE"; exit 64; }
           [[ -n "$SOURCE_REF" && "$SOURCE_REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#SOURCE_REF} -le 200 ]] || {
             echo '::error::ref must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only, no leading dash).'
@@ -170,18 +187,20 @@ jobs:
           [[ "$EMULATOR" == 'true' || "$EMULATOR" == 'false' ]] || { echo '::error::EMULATOR must be true or false.'; exit 64; }
           [[ "$SCREENSHOTS" =~ ^(false|true|only)$ ]] || { echo '::error::SCREENSHOTS must be false, true or only.'; exit 64; }
           [[ "$FGS_VIDEO" =~ ^(false|true|only)$ ]] || { echo '::error::FGS_VIDEO must be false, true or only.'; exit 64; }
+          [[ "$A11Y_VIDEO" =~ ^(false|true|only)$ ]] || { echo '::error::A11Y_VIDEO must be false, true or only.'; exit 64; }
           [[ -n "${TARGET_REPO_PAT:-}" ]] || {
             echo '::error::Missing public CI credential: TARGET_REPO_PAT (it must have read access to the source repository, env SOURCE_REPOSITORY).'
             exit 78
           }
           # tests: the instrumented tests; device: an emulator (and the hosts) for the tests, the screenshots and/or the video.
-          TESTS=false; [[ "$EMULATOR" == 'true' && "$SCREENSHOTS" != 'only' && "$FGS_VIDEO" != 'only' ]] && TESTS=true
+          TESTS=false; [[ "$EMULATOR" == 'true' && "$SCREENSHOTS" != 'only' && "$FGS_VIDEO" != 'only' && "$A11Y_VIDEO" != 'only' ]] && TESTS=true
           SHOTS=false; [[ "$SCREENSHOTS" != 'false' ]] && SHOTS=true
           VIDEO=false; [[ "$FGS_VIDEO" != 'false' ]] && VIDEO=true
-          DEVICE=false; [[ "$TESTS" == 'true' || "$SHOTS" == 'true' || "$VIDEO" == 'true' ]] && DEVICE=true
+          AVIDEO=false; [[ "$A11Y_VIDEO" != 'false' ]] && AVIDEO=true
+          DEVICE=false; [[ "$TESTS" == 'true' || "$SHOTS" == 'true' || "$VIDEO" == 'true' || "$AVIDEO" == 'true' ]] && DEVICE=true
           echo "SOURCE_REF=$SOURCE_REF" >> "$GITHUB_ENV"
-          { echo "emulator=$TESTS"; echo "screenshots=$SHOTS"; echo "fgsvideo=$VIDEO"; echo "device=$DEVICE"; } >> "$GITHUB_OUTPUT"
-          echo "Trigger: $EVENT_NAME · mode: $MODE · ref: $SOURCE_REF · instrumented tests: $TESTS · screenshots: $SCREENSHOTS · fgs video: $FGS_VIDEO"
+          { echo "emulator=$TESTS"; echo "screenshots=$SHOTS"; echo "fgsvideo=$VIDEO"; echo "a11yvideo=$AVIDEO"; echo "device=$DEVICE"; } >> "$GITHUB_OUTPUT"
+          echo "Trigger: $EVENT_NAME · mode: $MODE · ref: $SOURCE_REF · instrumented tests: $TESTS · screenshots: $SCREENSHOTS · fgs video: $FGS_VIDEO · a11y video: $A11Y_VIDEO"
 
       - name: Checkout source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -378,7 +397,7 @@ jobs:
         env:
           # Play phone screenshots must be at most 2:1; the classic Pixel profile is 1080x1920 (9:16),
           # also the size the FGS demo video is recorded at.
-          AVD_DEVICE: ${{ (steps.request.outputs.screenshots == 'true' || steps.request.outputs.fgsvideo == 'true') && 'pixel' || 'pixel_6' }}
+          AVD_DEVICE: ${{ (steps.request.outputs.screenshots == 'true' || steps.request.outputs.fgsvideo == 'true' || steps.request.outputs.a11yvideo == 'true') && 'pixel' || 'pixel_6' }}
         run: |
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
@@ -947,6 +966,183 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
 
+      # A11Y_VIDEO mode. The Play Console video for the accessibility service's prominent disclosure:
+      # A11yDemoTest drives the flow while `screenrecord` records the screen (no host needed). Steps are
+      # mapped onto the video as in FGS_VIDEO mode, with one frame per step OCR'd into this log.
+      - name: Google Play accessibility-disclosure demo video on the emulator
+        if: steps.layout.outputs.ready == 'true' && steps.request.outputs.a11yvideo == 'true'
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}/mobile/android
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          ADB="$SDK/platform-tools/adb"
+          APP_APK=app/build/outputs/apk/debug/app-debug.apk
+          TEST_APK=app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
+          [[ -f "$APP_APK" && -f "$TEST_APK" ]] || { echo '::error::debug APK or test APK missing.'; exit 65; }
+          grep -rq 'class A11yDemoTest' app/src/androidTest || { echo '::error::A11yDemoTest is not on this ref.'; exit 66; }
+          W="$RUNNER_TEMP/remohop-a11y"; OUT="$RUNNER_TEMP/remohop-a11y-demo-video"
+          rm -rf "$W" "$OUT"; mkdir -p "$W" "$OUT/frames"
+
+          REC_PID=''
+          cleanup() {
+            [[ -n "$REC_PID" ]] && kill "$REC_PID" 2>/dev/null || true
+            "$ADB" shell settings put secure enabled_accessibility_services "''" > /dev/null 2>&1 || true
+            "$ADB" shell settings put system show_touches 0 > /dev/null 2>&1 || true
+            for s in window_animation_scale transition_animation_scale animator_duration_scale; do "$ADB" shell settings put global "$s" 0 > /dev/null 2>&1 || true; done
+            "$ADB" shell am broadcast -a com.android.systemui.demo -e command exit > /dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          # ffmpeg (ffprobe, frames, GIF) and tesseract (frame text into the log), if the image lacks them.
+          if ! command -v ffmpeg > /dev/null || ! command -v tesseract > /dev/null; then
+            sudo apt-get update -qq > /dev/null 2>&1 || true
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ffmpeg tesseract-ocr > "$W/apt.log" 2>&1 || { tail -n 10 "$W/apt.log"; echo '::warning::installing ffmpeg/tesseract failed; the video is kept without checks.'; }
+          fi
+
+          # The screen as a user sees it: animations on, touches shown, a clean status bar (System UI
+          # demo mode, notification icons visible), gesture navigation.
+          for s in window_animation_scale transition_animation_scale animator_duration_scale; do "$ADB" shell settings put global "$s" 1 > /dev/null 2>&1 || true; done
+          "$ADB" shell settings put system show_touches 1 > /dev/null 2>&1 || true
+          "$ADB" shell settings put global sysui_demo_allowed 1 > /dev/null 2>&1 || true
+          demo() { "$ADB" shell am broadcast -a com.android.systemui.demo -e command "$@" > /dev/null 2>&1 || true; }
+          demo enter
+          demo clock -e hhmm 0941
+          demo battery -e level 100 -e plugged false -e powersave false
+          demo network -e wifi show -e level 4 -e fully true
+          demo network -e mobile show -e datatype none -e level 4 -e fully true
+          demo notifications -e visible true
+          demo status -e bluetooth hide -e alarm hide -e volume hide -e location hide -e mute hide -e speakerphone hide -e zen hide -e sync hide -e tty hide -e eri hide
+          "$ADB" shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.gestural > /dev/null 2>&1 || true
+          "$ADB" shell cmd statusbar collapse > /dev/null 2>&1 || true
+          echo "screen: $(timeout 10 "$ADB" shell wm size 2>/dev/null | tr -d '\r' | tail -n 1)"
+
+          "$ADB" install -r -t -g "$APP_APK" > "$W/install.log" 2>&1 \
+            && "$ADB" install -r -t "$TEST_APK" >> "$W/install.log" 2>&1 \
+            || { tail -n 10 "$W/install.log"; echo '::error::installing the APKs failed.'; exit 1; }
+          "$ADB" shell input keyevent KEYCODE_HOME > /dev/null 2>&1 || true
+          # The emulator's own notifications ("Serial console enabled", the physical keyboard) are not
+          # part of the demo: snooze what can be snoozed (keys hold '|', hence the inner quotes).
+          SN=0
+          while read -r k; do
+            [[ -n "$k" && "$k" != *"|$EXPECTED_APP_ID|"* ]] || continue
+            "$ADB" shell -n "cmd notification snooze --for 3600000 '$k'" > /dev/null 2>&1 && SN=$((SN + 1)) || true
+          done < <("$ADB" shell -n cmd notification list 2>/dev/null | tr -d '\r')
+          echo "snoozed $SN other notification(s); still posted: $("$ADB" shell -n cmd notification list 2>/dev/null | tr -d '\r' | grep -c . || true)"
+          sleep 2
+          "$ADB" logcat -c > /dev/null 2>&1 || true
+
+          # Record (screenrecord stops by itself after 3 minutes; the demo takes well under one). The
+          # first output line is the device uptime at the start, the zero of the video's timeline.
+          "$ADB" shell rm -f /sdcard/a11y.mp4 > /dev/null 2>&1 || true
+          "$ADB" shell 'cat /proc/uptime; exec screenrecord --bit-rate 6000000 --size 1080x1920 /sdcard/a11y.mp4' > "$W/screenrecord.log" 2>&1 &
+          REC_PID=$!
+          sleep 2
+          "$ADB" shell pidof screenrecord > /dev/null 2>&1 || { cat "$W/screenrecord.log" | cut -c1-300 | tail -n 10; echo '::error::screenrecord did not start.'; exit 1; }
+          rc=0
+          timeout 170 "$ADB" shell am instrument -w \
+            -e class com.remohop.app.A11yDemoTest -e remohop_a11y_demo 1 \
+            "$EXPECTED_APP_ID.test/androidx.test.runner.AndroidJUnitRunner" > "$W/instrument.log" 2>&1 || rc=$?
+          sleep 1
+          # SIGINT lets screenrecord finish the MP4 (moov atom); then wait for it to exit.
+          "$ADB" shell 'pkill -INT screenrecord || kill -2 $(pidof screenrecord)' > /dev/null 2>&1 || true
+          for _ in $(seq 1 30); do kill -0 "$REC_PID" 2>/dev/null || break; sleep 0.5; done
+          kill "$REC_PID" 2>/dev/null || true
+          REC_PID=''
+          sleep 1
+          VIDEO="$OUT/remohop-a11y-demo.mp4"
+          "$ADB" pull /sdcard/a11y.mp4 "$VIDEO" > /dev/null 2>&1 || echo '::warning::could not pull the recording.'
+
+          echo '--- A11yDemoTest progress (logcat tag RemoHopA11y) ---'
+          timeout 30 "$ADB" logcat -d -s RemoHopA11y:I 2>/dev/null | grep -v '^--------' | sed -E 's/^[0-9-]+ [0-9:.]+ +[0-9]+ +[0-9]+ //' | cut -c1-400 | tail -n 40 | tee "$W/progress.log" || true
+          ok=true
+          if [[ $rc -ne 0 ]] || ! grep -q '^OK (1 test)' "$W/instrument.log" || ! grep -q 'stage end ' "$W/progress.log"; then
+            ok=false
+            grep -E 'FAILURES|AssertionError|Exception|Error|Tests run|OK \(|Process crashed' "$W/instrument.log" | cut -c1-400 | head -n 20 || true
+            echo '--- crash buffer (tail) ---'
+            timeout 30 "$ADB" logcat -d -b crash 2>/dev/null | sed -E 's#(127\.0\.0\.1:[0-9]+/)[A-Za-z0-9_=-]{16,}#\1<token>#g' | grep -v '^--------' | cut -c1-300 | tail -n 30 || true
+            echo '--- window focus ---'
+            timeout 30 "$ADB" shell dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | cut -c1-200 | head -n 4 || true
+            # Why the app's process went away ("Process crashed"): the crash
+            # buffer's stack trace, a native crash's signal and backtrace, or
+            # the system killing it. Lines that mention a password are left out.
+            echo '--- app process death (crash buffer, native crash, kills) ---'
+            { timeout 30 "$ADB" logcat -d -b crash 2>/dev/null || true
+              timeout 30 "$ADB" logcat -d -s 'DEBUG:F' 'libc:F' 'ActivityManager:I' 'lowmemorykiller:I' 'GoLog:E' 2>/dev/null |
+                grep -E 'remohop|signal|backtrace|#[0-9]+ pc|Abort|panic|goroutine|lowmemorykiller' || true
+            } | grep -v -i 'password' | grep -v '^--------' | cut -c1-300 | tail -n 80 || true
+          fi
+
+          # The video: container, codec, size, length; one frame per step; a contact sheet; a GIF.
+          if [[ -s "$VIDEO" ]] && command -v ffprobe > /dev/null; then
+            INFO="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames -show_entries format=duration,size -of default=noprint_wrappers=1 "$VIDEO" | tr '\n' ' ')"
+            echo "video: $INFO"
+            DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$VIDEO")"
+            SIZE="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$VIDEO")"
+            UP0="$(head -n 1 "$W/screenrecord.log" | awk '{print $1}')"
+            # The steps on the raw recording's timeline ("stage <name> uptime=<ms>" minus its start),
+            # then the published cut: from the home screen just before the first step to the end.
+            sed -nE 's/.*stage ([a-z-]+) uptime=([0-9]+).*/\1 \2/p' "$W/progress.log" > "$W/stages.txt"
+            python3 - "$W/stages.txt" "$UP0" "$DUR" > "$W/plan.txt" <<'PY'
+          import sys
+          rows = [l.split() for l in open(sys.argv[1]) if l.strip()]
+          up0, dur = float(sys.argv[2]), float(sys.argv[3])
+          t = [max(0.0, int(u) / 1000 - up0) for _, u in rows]
+          # The test shows the home screen for 1.5 s before its first step: open on it.
+          start = min(max(t[0] - 1.2, 0.0), dur) if t else 0.0
+          print('start %.2f' % start)
+          for i, (name, _) in enumerate(rows):
+              # A representative frame: halfway to the next step (or 2 s on for the last).
+              mid = (t[i] + t[i + 1]) / 2 if i + 1 < len(t) else t[i] + 2
+              print('%s %.1f %.2f' % (name, max(0.0, t[i] - start), min(max(mid - start, 0.0), dur - start - 0.5)))
+          PY
+            START="$(sed -n 's/^start //p' "$W/plan.txt")"
+            RAW="$OUT/remohop-a11y-demo-raw.mp4"
+            mv "$VIDEO" "$RAW"
+            # Re-encoded at a constant 30 fps (H.264 high, yuv420p, faststart): what video sites expect.
+            if ! ffmpeg -nostdin -v error -y -ss "$START" -i "$RAW" -c:v libx264 -preset slow -crf 18 -r 30 -pix_fmt yuv420p -movflags +faststart -an "$VIDEO"; then
+              echo '::warning::the cut failed; publishing the raw recording.'; cp "$RAW" "$VIDEO"; START=0
+            fi
+            INFO="$(ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,width,height,avg_frame_rate,nb_frames -show_entries format=duration,size -of default=noprint_wrappers=1 "$VIDEO" | tr '\n' ' ')"
+            echo "published video (cut at ${START}s of the raw recording): $INFO"
+            DUR="$(ffprobe -v error -show_entries format=duration -of csv=p=0 "$VIDEO")"
+            SIZE="$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height -of csv=s=x:p=0 "$VIDEO")"
+            : > "$OUT/chapters.txt"
+            n=0
+            while read -r name t ft; do
+              n=$((n + 1))
+              printf '%5ss  %s\n' "$t" "$name" >> "$OUT/chapters.txt"
+              f="$OUT/frames/$(printf '%02d' "$n")-$name.png"
+              ffmpeg -nostdin -v error -y -ss "$ft" -i "$VIDEO" -frames:v 1 "$f" || true
+              [[ -s "$f" ]] || { echo "frame ${ft}s ($name): none"; continue; }
+              if command -v tesseract > /dev/null; then
+                TXT="$({ tesseract "$f" - --psm 11 2>/dev/null || true; } | tr -s ' \n\r\t' ' ' | cut -c1-360)"
+                echo "frame ${ft}s ($name): ${TXT}"
+              fi
+            done < <(grep -v '^start ' "$W/plan.txt")
+            echo '--- steps on the published video timeline ---'
+            cat "$OUT/chapters.txt"
+            ffmpeg -nostdin -v error -y -i "$VIDEO" -vf 'fps=1/2,scale=216:-1,tile=8x3' -frames:v 1 "$OUT/contact-sheet.png" || true
+            ffmpeg -nostdin -v error -y -i "$VIDEO" -vf 'fps=8,scale=360:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128[p];[b][p]paletteuse' "$OUT/remohop-a11y-demo-preview.gif" || true
+            echo "$INFO" > "$OUT/video-info.txt"
+            ls -l "$OUT" "$OUT/frames" | awk 'NR>1{print $5, $NF}'
+            echo "- Accessibility demo video: ${SIZE}, $(printf '%.1f' "$DUR") s, kept as the artifact \`remohop-a11y-demo-video\` (remohop-a11y-demo.mp4, a GIF preview, one frame per step, chapters.txt)" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -s "$VIDEO" ]]; then
+            echo "- Accessibility demo video: $(du -h "$VIDEO" | cut -f1), kept as the artifact \`remohop-a11y-demo-video\` (not checked: no ffprobe)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo '::error::no recording.'; ok=false
+          fi
+          [[ "$ok" == 'true' ]] || { echo "::error::A11yDemoTest failed (exit $rc); the recording so far is in the artifact."; exit 1; }
+
+      - name: Keep the accessibility demo video
+        if: always() && steps.layout.outputs.ready == 'true' && steps.request.outputs.a11yvideo == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: remohop-a11y-demo-video
+          path: ${{ runner.temp }}/remohop-a11y-demo-video/
+          retention-days: 90
+          if-no-files-found: warn
+
       - name: Stop the emulator
         if: always() && steps.layout.outputs.ready == 'true' && steps.request.outputs.device == 'true'
         run: |
@@ -984,5 +1180,6 @@ jobs:
             A=''
             [[ "${{ steps.request.outputs.screenshots }}" == 'true' ]] && A='the Play screenshots'
             [[ "${{ steps.request.outputs.fgsvideo }}" == 'true' ]] && A="${A:+$A and }the FGS demo video"
+            [[ "${{ steps.request.outputs.a11yvideo }}" == 'true' ]] && A="${A:+$A and }the accessibility demo video"
             if [[ -n "$A" ]]; then echo "- No signing; artifacts: $A only."; else echo '- No signing; nothing uploaded.'; fi
           } >> "$GITHUB_STEP_SUMMARY"
