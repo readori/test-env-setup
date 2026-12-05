@@ -10,6 +10,9 @@
 #   internal   : bundle, then upload it to the Play internal track as a draft release through the
 #                Android Publisher API (PLAY_SERVICE_ACCOUNT_JSON; token masked, key file deleted at once).
 #   play-check : only opens and deletes a Play edit, to check the API accepts com.readori.mail.
+#   internal-release : no build. Publishes the internal-track draft whose version code is
+#                computed from version + build_number (status draft -> completed), so internal
+#                testers get it. Fails without changing anything if that draft is not on the track.
 #
 # aab_pubkey (bundle only, for the first hand-made upload in Play Console): base64 of an RSA public key
 # PEM. The .aab is encrypted with a random AES-256 key wrapped with that RSA key, and both go up as a
@@ -25,11 +28,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'verify = debug build + tests + lint; bundle = signed .aab; internal = bundle + Play internal track (draft); play-check = open and delete a Play edit'
+        description: 'verify = debug build + tests + lint; bundle = signed .aab; internal = bundle + Play internal track (draft); internal-release = publish that internal draft to testers; play-check = open and delete a Play edit'
         required: true
         default: verify
         type: choice
-        options: [verify, bundle, internal, play-check]
+        options: [verify, bundle, internal, internal-release, play-check]
       source_ref:
         description: 'Private readori/CloudMail branch, tag or SHA'
         required: true
@@ -65,7 +68,7 @@ concurrency:
 
 jobs:
   android:
-    if: inputs.mode != 'play-check'
+    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release'
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -300,15 +303,25 @@ jobs:
           echo "Uploaded version code $UP to internal (draft)."
 
   play-check:
-    if: inputs.mode == 'play-check'
+    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release'
+    name: Play ${{ inputs.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Open and delete a Play edit
+      - name: Play API (${{ inputs.mode }})
         env:
           PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          MODE: ${{ inputs.mode }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
+          if [[ "$MODE" == internal-release ]]; then
+            [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo '::error::version must be x.y.z'; exit 64; }
+            VC=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 10000 + BASH_REMATCH[3] * 100 ))
+            [[ "$BUILD" =~ ^[0-9]+$ ]] && (( BUILD >= 1 && BUILD <= 99 )) || { echo '::error::build_number 1..99'; exit 64; }
+            VC=$(( VC + BUILD ))
+          fi
           umask 077
           SA="$RUNNER_TEMP/sa.json"; printf '%s' "$PLAY_JSON" > "$SA"
           KEY="$RUNNER_TEMP/sa.pem"
@@ -340,5 +353,24 @@ jobs:
           }
           EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
             || { echo '::error::Could not open a Play edit.'; exit 1; }
-          call DELETE "$API/edits/$EDIT" > /dev/null || true
-          echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
+          if [[ "$MODE" == play-check ]]; then
+            call DELETE "$API/edits/$EDIT" > /dev/null || true
+            echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
+            exit 0
+          fi
+          # internal-release: flip the draft holding $VC to completed; other releases are kept, except
+          # older completed ones, which a new completed release replaces on the track anyway.
+          abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
+          TRACK="$(call GET "$API/edits/$EDIT/tracks/internal")" || abort 'Could not read the internal track.'
+          BODY="$(python3 -c 'import json,sys
+          t=json.loads(sys.argv[1]); vc=sys.argv[2]; hit=False
+          for r in t.get("releases",[]):
+              if vc in r.get("versionCodes",[]):
+                  if r.get("status")!="draft": sys.exit("version code %s is already %s on internal" % (vc, r.get("status")))
+                  r["status"]="completed"; hit=True
+          if not hit: sys.exit("no internal release holds version code %s" % vc)
+          rel=[r for r in t["releases"] if not (r.get("status")=="completed" and vc not in r.get("versionCodes",[]))]
+          print(json.dumps({"track":"internal","releases":rel}))' "$TRACK" "$VC")" || abort 'Nothing published (see the line above).'
+          call PUT "$API/edits/$EDIT/tracks/internal" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort 'Track update failed.'
+          call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; nothing was published.'
+          echo "Published version code $VC on the internal track (draft -> completed); internal testers can install it."
