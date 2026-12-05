@@ -1371,6 +1371,9 @@ jobs:
               xcrun simctl launch "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || fail 'The app did not relaunch after the seed.'
               sleep 20
               for orient in PORTRAIT LANDSCAPE_LEFT; do
+                # Portrait 13": the right column is under 493 pt, so one preview under the size
+                # segments (passport-card.md §5.1); landscape shows both previews side by side.
+                if [[ "$orient" == PORTRAIT ]]; then PA=atlas-passport-size-square; PB=atlas-passport-size-story; else PA=atlas-passport-preview-square; PB=atlas-passport-preview-story; fi
                 cat > "$OUT/wide-$orient.yaml" <<YAML
           appId: $SIM_BUNDLE_ID
           ---
@@ -1382,13 +1385,13 @@ jobs:
           - extendedWaitUntil: { visible: { id: "atlas-footprints-station-$FIRST" }, timeout: 30000 }
           - assertVisible: { id: "atlas-footprints-side" }
           - assertVisible: { id: "atlas-footprints-group-row" }
-          - assertVisible: { id: "atlas-passport-preview-square" }
-          - assertVisible: { id: "atlas-passport-preview-story" }
+          - assertVisible: { id: "$PA" }
+          - assertVisible: { id: "$PB" }
           - assertVisible: { id: "atlas-passport-share" }
           YAML
                 sed -i '' -e 's/^          //' "$OUT/wide-$orient.yaml"
                 if maestro --device "$UDID" test "$OUT/wide-$orient.yaml" > "$OUT/maestro-wide-$orient.log" 2>&1; then
-                  echo "wide footprints ($orient): sidebar, total, station row, group row, both previews, share button"
+                  echo "wide footprints ($orient): sidebar, total, station row, group row, size choice ($PA, $PB), share button"
                 else
                   fail "Wide footprints ($orient): a wide-window view was missing."
                   echo "missing: $(grep -oE 'atlas-[a-z0-9-]+' "$OUT/maestro-wide-$orient.log" | tail -1)"
