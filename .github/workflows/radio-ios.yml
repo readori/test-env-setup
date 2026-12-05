@@ -1397,25 +1397,31 @@ jobs:
                   echo "missing: $(grep -oE 'atlas-[a-z0-9-]+' "$OUT/maestro-wide-$orient.log" | tail -1)"
                 fi
               done
-              cat > "$OUT/share.yaml" <<YAML
+              # Landscape (both previews): share the square card, dismiss the popover, share the story card.
+              for size in square story; do
+                cat > "$OUT/share-$size.yaml" <<YAML
           appId: $SIM_BUNDLE_ID
           ---
-          - tapOn: { id: "atlas-passport-preview-square" }
+          - tapOn: { id: "atlas-passport-preview-$size" }
           - tapOn: { id: "atlas-passport-share" }
           - waitForAnimationToEnd: { timeout: 5000 }
+          - tapOn: { point: "20%,90%" }
+          - waitForAnimationToEnd: { timeout: 3000 }
           YAML
-              sed -i '' -e 's/^          //' "$OUT/share.yaml"
-              maestro --device "$UDID" test "$OUT/share.yaml" > "$OUT/maestro-share.log" 2>&1 || echo 'share: Maestro reported a failure (checked by the file below)'
-              sleep 8
-              PNG="$(find "$(container)/Library/Caches" -path '*share-passport*' -name 'hourwave-passport-square.png' 2>/dev/null | head -1)"
-              if [[ -n "$PNG" ]]; then
-                W="$(sips -g pixelWidth "$PNG" 2>/dev/null | awk '/pixelWidth/ {print $2}')"
-                H="$(sips -g pixelHeight "$PNG" 2>/dev/null | awk '/pixelHeight/ {print $2}')"
-                echo "passport export: ${W} x ${H}"
-                [[ "$W" == 1080 && "$H" == 1080 ]] || fail "The square passport card is ${W} x ${H}, not 1080 x 1080."
-              else
-                fail 'No passport card PNG was written after tapping share.'
-              fi
+                sed -i '' -e 's/^          //' "$OUT/share-$size.yaml"
+                maestro --device "$UDID" test "$OUT/share-$size.yaml" > "$OUT/maestro-share-$size.log" 2>&1 || echo "share $size: Maestro reported a failure (checked by the file below)"
+                sleep 6
+                PNG="$(find "$(container)/Library/Caches" -path '*share-passport*' -name "hourwave-passport-$size.png" 2>/dev/null | head -1)"
+                [[ "$size" == square ]] && WANT_H=1080 || WANT_H=1920
+                if [[ -n "$PNG" ]]; then
+                  W="$(sips -g pixelWidth "$PNG" 2>/dev/null | awk '/pixelWidth/ {print $2}')"
+                  H="$(sips -g pixelHeight "$PNG" 2>/dev/null | awk '/pixelHeight/ {print $2}')"
+                  echo "passport export ($size): ${W} x ${H}"
+                  [[ "$W" == 1080 && "$H" == "$WANT_H" ]] || fail "The $size passport card is ${W} x ${H}, not 1080 x $WANT_H."
+                else
+                  fail "No $size passport card PNG was written after tapping share."
+                fi
+              done
               if alive; then echo 'after share: app is up'; else fail 'The app died after tapping share.'; fi
             else
               fail 'Maestro could not be installed.'
