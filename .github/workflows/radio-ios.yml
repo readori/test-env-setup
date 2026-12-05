@@ -1395,22 +1395,24 @@ jobs:
                 else
                   fail "Wide footprints ($orient): a wide-window view was missing."
                   echo "missing: $(grep -oE 'atlas-[a-z0-9-]+' "$OUT/maestro-wide-$orient.log" | tail -1)"
+                  echo "atlas ids on screen: $(maestro --device "$UDID" hierarchy 2>/dev/null | grep -oE 'atlas-[a-z]+(-[a-z]+)*' | sort -u | paste -sd' ' - | cut -c1-400)"
                 fi
               done
-              # Landscape (both previews): share the square card, dismiss the popover, share the story card.
+              # Landscape (both previews): for each size, select it and tap share. The PNG is written
+              # before the popover opens, so it is checked first; the popover is dismissed in a second
+              # flow after a pause (a dismiss tap sent before the popover is up is lost, and the next
+              # tap then only closes the popover).
               for size in square story; do
                 cat > "$OUT/share-$size.yaml" <<YAML
           appId: $SIM_BUNDLE_ID
           ---
           - tapOn: { id: "atlas-passport-preview-$size" }
-          - tapOn: { id: "atlas-passport-share" }
-          - waitForAnimationToEnd: { timeout: 5000 }
-          - tapOn: { point: "20%,90%" }
           - waitForAnimationToEnd: { timeout: 3000 }
+          - tapOn: { id: "atlas-passport-share" }
           YAML
                 sed -i '' -e 's/^          //' "$OUT/share-$size.yaml"
                 maestro --device "$UDID" test "$OUT/share-$size.yaml" > "$OUT/maestro-share-$size.log" 2>&1 || echo "share $size: Maestro reported a failure (checked by the file below)"
-                sleep 6
+                sleep 8
                 PNG="$(find "$(container)/Library/Caches" -path '*share-passport*' -name "hourwave-passport-$size.png" 2>/dev/null | head -1)"
                 [[ "$size" == square ]] && WANT_H=1080 || WANT_H=1920
                 if [[ -n "$PNG" ]]; then
@@ -1421,6 +1423,15 @@ jobs:
                 else
                   fail "No $size passport card PNG was written after tapping share."
                 fi
+                cat > "$OUT/dismiss.yaml" <<YAML
+          appId: $SIM_BUNDLE_ID
+          ---
+          - tapOn: { point: "20%,90%" }
+          - waitForAnimationToEnd: { timeout: 3000 }
+          YAML
+                sed -i '' -e 's/^          //' "$OUT/dismiss.yaml"
+                maestro --device "$UDID" test "$OUT/dismiss.yaml" > "$OUT/maestro-dismiss.log" 2>&1 || echo "dismiss after $size: Maestro reported a failure"
+                sleep 3
               done
               if alive; then echo 'after share: app is up'; else fail 'The app died after tapping share.'; fi
             else
