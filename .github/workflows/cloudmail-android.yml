@@ -221,7 +221,8 @@ jobs:
           grep -q 'android:targetSdkVersion="36"' <<<"$MANIFEST" || { echo '::error::targetSdk is not 36'; exit 1; }
           grep -q 'com.android.vending.BILLING' <<<"$MANIFEST" || { echo '::error::no BILLING permission'; exit 1; }
           if grep -q 'AD_ID' <<<"$MANIFEST"; then echo '::error::AD_ID permission must not be declared'; exit 1; fi
-          ALLOWED='INTERNET|ACCESS_NETWORK_STATE|POST_NOTIFICATIONS|BILLING|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+          # WAKE_LOCK + c2dm RECEIVE come from firebase-messaging (new-mail push).
+          ALLOWED='INTERNET|ACCESS_NETWORK_STATE|POST_NOTIFICATIONS|BILLING|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION|WAKE_LOCK|RECEIVE'
           EXTRA=$(grep -o 'uses-permission[^>]*android:name="[^"]*"' <<<"$MANIFEST" | sed 's/.*name="//;s/"//;s/.*\.//' | grep -Ev "^($ALLOWED)$" || true)
           [ -z "$EXTRA" ] || { echo "::error::unexpected permissions: $EXTRA"; exit 1; }
           grep -o 'android:versionCode="[^"]*"\|android:versionName="[^"]*"' <<<"$MANIFEST" | head -2
