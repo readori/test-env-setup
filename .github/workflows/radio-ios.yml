@@ -1398,20 +1398,34 @@ jobs:
                   echo "atlas ids on screen: $(maestro --device "$UDID" hierarchy 2>/dev/null | grep -oE 'atlas-[a-z]+(-[a-z]+)*' | sort -u | paste -sd' ' - | cut -c1-400)"
                 fi
               done
-              # Landscape (both previews): for each size, select it and tap share. The PNG is written
-              # before the popover opens, so it is checked first; the popover is dismissed in a second
-              # flow after a pause (a dismiss tap sent before the popover is up is lost, and the next
-              # tap then only closes the popover).
+              # Landscape (both previews): each size from a fresh launch (no popover to dismiss, no
+              # coordinate taps): 足迹 -> select the size -> share. The PNG is written before the
+              # popover opens and the export folder is recreated on each share, so each size is
+              # checked before the next one runs.
               for size in square story; do
+                xcrun simctl terminate "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || true
+                sleep 2
+                xcrun simctl launch "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || fail "The app did not relaunch for the $size share."
+                sleep 20
                 cat > "$OUT/share-$size.yaml" <<YAML
           appId: $SIM_BUNDLE_ID
           ---
+          - setOrientation: LANDSCAPE_LEFT
+          - waitForAnimationToEnd: { timeout: 3000 }
+          - extendedWaitUntil: { visible: { id: "atlas-sidebar" }, timeout: 20000 }
+          - tapOn: { id: "atlas-side-footprints" }
+          - extendedWaitUntil: { visible: { id: "atlas-footprints-side" }, timeout: 30000 }
+          - extendedWaitUntil: { visible: { id: "atlas-passport-preview-$size" }, timeout: 20000 }
           - tapOn: { id: "atlas-passport-preview-$size" }
           - waitForAnimationToEnd: { timeout: 3000 }
           - tapOn: { id: "atlas-passport-share" }
           YAML
                 sed -i '' -e 's/^          //' "$OUT/share-$size.yaml"
-                maestro --device "$UDID" test "$OUT/share-$size.yaml" > "$OUT/maestro-share-$size.log" 2>&1 || echo "share $size: Maestro reported a failure (checked by the file below)"
+                if ! maestro --device "$UDID" test "$OUT/share-$size.yaml" > "$OUT/maestro-share-$size.log" 2>&1; then
+                  echo "share $size: Maestro reported a failure (checked by the file below)"
+                  echo "share $size failed at: $(grep -aE 'FAILED|not found|Assertion' "$OUT/maestro-share-$size.log" | grep -oE 'atlas-[a-z0-9-]+|Orientation' | head -1)"
+                  echo "atlas ids on screen: $(maestro --device "$UDID" hierarchy 2>/dev/null | grep -oE 'atlas-[a-z]+(-[a-z]+)*' | sort -u | paste -sd' ' - | cut -c1-400)"
+                fi
                 sleep 8
                 PNG="$(find "$(container)/Library/Caches" -path '*share-passport*' -name "hourwave-passport-$size.png" 2>/dev/null | head -1)"
                 [[ "$size" == square ]] && WANT_H=1080 || WANT_H=1920
@@ -1423,15 +1437,6 @@ jobs:
                 else
                   fail "No $size passport card PNG was written after tapping share."
                 fi
-                cat > "$OUT/dismiss.yaml" <<YAML
-          appId: $SIM_BUNDLE_ID
-          ---
-          - tapOn: { point: "20%,90%" }
-          - waitForAnimationToEnd: { timeout: 3000 }
-          YAML
-                sed -i '' -e 's/^          //' "$OUT/dismiss.yaml"
-                maestro --device "$UDID" test "$OUT/dismiss.yaml" > "$OUT/maestro-dismiss.log" 2>&1 || echo "dismiss after $size: Maestro reported a failure"
-                sleep 3
               done
               if alive; then echo 'after share: app is up'; else fail 'The app died after tapping share.'; fi
             else
