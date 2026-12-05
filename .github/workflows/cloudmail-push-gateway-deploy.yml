@@ -7,6 +7,9 @@ run-name: CF Mail push gateway deploy @ ${{ inputs.source_ref }}
 #   - the D1 database id is read from the existing Worker's bindings;
 #   - APNs secrets (APNS_KEY_ID / APNS_TEAM_ID / APNS_PRIVATE_KEY) are already stored on the
 #     Worker and survive `wrangler deploy`, so they are not re-uploaded from this repository.
+#   - FCM_SERVICE_ACCOUNT_JSON (optional repository secret): the Firebase service-account key for
+#     Android delivery. When set, it is checked and stored on the Worker after the deploy; when
+#     unset, nothing changes (FCM stays dormant, or keeps the value already on the Worker).
 
 on:
   workflow_dispatch:
@@ -37,6 +40,7 @@ jobs:
       TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
 
     steps:
       - name: Validate credentials
@@ -142,6 +146,24 @@ jobs:
       - name: Deploy gateway (existing secrets are kept)
         working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
         run: pnpm wrangler deploy --config wrangler-ci.toml
+
+      - name: Store FCM service-account key on the Worker (Android push)
+        if: env.FCM_SERVICE_ACCOUNT_JSON != ''
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Check the shape without printing anything from the key.
+          printf '%s' "$FCM_SERVICE_ACCOUNT_JSON" | python3 -c '
+          import json, sys
+          try: d = json.load(sys.stdin)
+          except Exception: raise SystemExit("::error::FCM_SERVICE_ACCOUNT_JSON is not valid JSON")
+          missing = [k for k in ("project_id", "client_email", "private_key") if not d.get(k)]
+          if d.get("type") != "service_account" or missing or "BEGIN PRIVATE KEY" not in d.get("private_key", ""):
+              raise SystemExit("::error::FCM_SERVICE_ACCOUNT_JSON is not a service-account key")
+          print("FCM key: service account for the configured Firebase project")'
+          printf '%s' "$FCM_SERVICE_ACCOUNT_JSON" | pnpm wrangler secret put FCM_SERVICE_ACCOUNT_JSON --config wrangler-ci.toml
+          echo "✅ FCM_SERVICE_ACCOUNT_JSON stored on the gateway Worker; Android delivery enabled."
 
       - name: Remove rendered config
         if: always()
