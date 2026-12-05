@@ -415,7 +415,9 @@ jobs:
           try: d=json.loads(body)
           except Exception: d={}
           e=d.get("error") or {}
-          msg=(e.get("message") or "").replace(pid,"<project>")[:200]
+          import re
+          msg=re.sub(r"\d{6,}","<n>",(e.get("message") or "").replace(pid,"<project>"))
+          msg=re.sub(r"https?://\S+","<url>",msg)[:200]
           extra=""
           if "permissions" in d or label=="iam": extra=" granted=%s" % sorted(d.get("permissions",[]))
           if label=="firebase-project" and code=="200": extra=" (already a Firebase project)"
