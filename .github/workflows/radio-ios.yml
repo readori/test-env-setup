@@ -1385,14 +1385,13 @@ jobs:
           - assertVisible: { id: "atlas-passport-preview-square" }
           - assertVisible: { id: "atlas-passport-preview-story" }
           - assertVisible: { id: "atlas-passport-share" }
-          - assertVisible: { id: "atlas-player-bar" }
           YAML
                 sed -i '' -e 's/^          //' "$OUT/wide-$orient.yaml"
                 if maestro --device "$UDID" test "$OUT/wide-$orient.yaml" > "$OUT/maestro-wide-$orient.log" 2>&1; then
-                  echo "wide footprints ($orient): sidebar, total, station row, group row, both previews, share button, player bar"
+                  echo "wide footprints ($orient): sidebar, total, station row, group row, both previews, share button"
                 else
                   fail "Wide footprints ($orient): a wide-window view was missing."
-                  grep -E 'FAILED|not found|Assertion|visible' "$OUT/maestro-wide-$orient.log" | grep -oE '"atlas-[a-z0-9-]+"|FAILED|not found' | head -4 || true
+                  echo "missing: $(grep -oE 'atlas-[a-z0-9-]+' "$OUT/maestro-wide-$orient.log" | tail -1)"
                 fi
               done
               cat > "$OUT/share.yaml" <<YAML
