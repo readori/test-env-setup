@@ -74,7 +74,7 @@ on:
         required: true
         type: string
       smoke:
-        description: 'verify only: none = build only; launch = also boot a simulator, start the app and check it stays up; drag = launch + Maestro swipes on the first screen; screenshots = App Store screenshots from apps/mobile/store-shots of the ref on a 6.9" simulator, both locales (see upload_screenshots)'
+        description: 'verify only: none = build only; launch = also boot a simulator, start the app and check it stays up; drag = launch + Maestro swipes on the first screen; screenshots = App Store screenshots from apps/mobile/store-shots of the ref on a 6.9" simulator, both locales (see upload_screenshots); ipad = wide window on an iPad simulator (seeded footprints, passport card export size)'
         required: false
         default: 'none'
         type: choice
@@ -83,6 +83,7 @@ on:
           - launch
           - drag
           - screenshots
+          - ipad
       upload_screenshots:
         description: 'verify + smoke=screenshots only: replace the 6.9" (APP_IPHONE_67) screenshot sets of the editable App Store version <version> with the captured images (en-US, zh-Hans). Unchecked = capture only; nothing leaves the runner.'
         required: false
@@ -853,7 +854,7 @@ jobs:
             rm -f "$RUNNER_TEMP/radio-assets.json"
           fi
           echo 'Simulator build: PASS'
-          if [[ "$SMOKE" == 'launch' || "$SMOKE" == 'drag' || "$SMOKE" == 'screenshots' ]]; then
+          if [[ "$SMOKE" == 'launch' || "$SMOKE" == 'drag' || "$SMOKE" == 'screenshots' || "$SMOKE" == 'ipad' ]]; then
             # Kept for the smoke step below (the runner is discarded afterwards).
             echo "SIM_APP_PATH=$APP_PATH" >> "$GITHUB_ENV"
             echo "SIM_BUNDLE_ID=$BUNDLE_ID" >> "$GITHUB_ENV"
@@ -1267,6 +1268,173 @@ jobs:
           xcrun simctl shutdown "$UDID" > /dev/null 2>&1 || true
           rm -rf "$OUT" "$RUNNER_TEMP/DerivedData-Radio-Verify"
           if [[ "$verdict" == 0 ]]; then echo 'Simulator smoke: PASS'; else echo 'Simulator smoke: FAIL'; fi
+          exit "$verdict"
+
+      # ---------------------------------------------------------------------
+      # 4b2. VERIFY mode, smoke=ipad: the wide window (Radio FEAT-55) on an iPad simulator.
+      #      Seeds a listening log from the public snapshot (station ids only), opens 足迹 in the
+      #      sidebar, checks the wide-only views by testID, taps "share passport card" and checks the
+      #      exported PNG is exactly 1080 x 1080. Public log: testIDs, pass/fail lines, two pixel
+      #      numbers, the app's own WARN / ERROR / [globe] lines. No screenshots, no artifacts.
+      # ---------------------------------------------------------------------
+      - name: iPad wide-window smoke
+        if: ${{ env.MODE == 'verify' && inputs.smoke == 'ipad' }}
+        shell: bash
+        timeout-minutes: 30
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/radio-ipad"
+          mkdir -p "$OUT"
+          REPORTS="$HOME/Library/Logs/DiagnosticReports"
+          mkdir -p "$REPORTS"
+          APP_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$SIM_APP_PATH/Info.plist" 2>/dev/null || basename "$SIM_APP_PATH" .app)"
+          verdict=0
+          fail() { echo "::error title=iPad smoke::$1"; verdict=1; }
+
+          UDID="$(xcrun simctl list devices available -j | jq -r '
+            [.devices | to_entries[] | select(.key | test("iOS")) | .value[] | select(.name | test("^iPad"))]
+            | (map(select(.name | test("iPad Pro 13"))) + map(select(.name | test("iPad Pro"))) + .) | .[0].udid // empty')"
+          [[ -n "$UDID" ]] || { echo '::error title=iPad smoke::No iPad simulator available on this runner.'; exit 70; }
+          echo "Simulator: $(xcrun simctl list devices available | grep -F "$UDID" | sed -E 's/ \([0-9A-F-]{36}\).*//' | xargs)"
+          xcrun simctl boot "$UDID" > /dev/null 2>&1 || true
+          xcrun simctl bootstatus "$UDID" -b > /dev/null 2>&1 || { echo '::error title=iPad smoke::Simulator did not boot.'; exit 70; }
+          xcrun simctl install "$UDID" "$SIM_APP_PATH" || { echo '::error title=iPad smoke::Install failed.'; exit 70; }
+          touch "$OUT/start"
+          app_entry() {
+            xcrun simctl spawn "$UDID" launchctl list 2>/dev/null \
+              | awk -v l="UIKitApplication:$SIM_BUNDLE_ID" 'index($3, l) == 1 { print $1, $2; exit }'
+          }
+          alive() { [[ "$(app_entry)" =~ ^[0-9]+\  ]]; }
+          container() { xcrun simctl get_app_container "$UDID" "$SIM_BUNDLE_ID" data 2>/dev/null || true; }
+
+          # 1. Cold start (creates the data container).
+          xcrun simctl launch "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || fail 'The app did not launch.'
+          sleep 30
+          if alive; then echo 'launch: app is up after 30 s'; else fail 'The app died within 30 s of a cold start.'; fi
+
+          # 2. Seed a listening log (AsyncStorage `hourwave.listening-log.v1`): three stations of the
+          #    public JP shard, heard 3, 2 and 1 times over three months. Only ids and names go in;
+          #    nothing is printed but counts.
+          SEED_OK=0
+          if [[ "$verdict" == 0 ]]; then
+            UA="Hourwave/${APP_VERSION:-0.0.0}"
+            if curl -fsS -m 30 -A "$UA" "${EXPO_PUBLIC_HOURWAVE_API%/}/snapshot/manifest.json" -o "$OUT/manifest.json" \
+              && SHARD_PATH="$(jq -r '.shards[] | select(.key == "country/JP") | .path' "$OUT/manifest.json")" \
+              && [[ -n "$SHARD_PATH" ]] \
+              && curl -fsS -m 60 -A "$UA" "${EXPO_PUBLIC_HOURWAVE_API%/}/snapshot/v/$(jq -r .version "$OUT/manifest.json")/$SHARD_PATH" -o "$OUT/jp.json"; then
+              xcrun simctl launch "$UDID" com.apple.Preferences > /dev/null 2>&1 || true
+              sleep 3
+              xcrun simctl terminate "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || true
+              sleep 3
+              DIR="$(container)/Library/Application Support/$SIM_BUNDLE_ID/RCTAsyncLocalStorage_V1"
+              mkdir -p "$DIR"
+              if python3 - "$OUT/jp.json" "$DIR" <<'PY'
+          import hashlib, json, os, sys, time
+          shard, d = sys.argv[1], sys.argv[2]
+          st = [s for s in json.load(open(shard))["stations"] if s.get("name")][:3]
+          if len(st) < 3: sys.exit(1)
+          now = int(time.time() * 1000); day = 86400000
+          plan = [(st[0], [1, 20, 45]), (st[1], [3, 40]), (st[2], [70])]
+          items = []
+          for s, ago in plan:
+              for a in ago:
+                  t = now - a * day
+                  e = {"id": s["id"], "name": s["name"], "countryCode": "JP", "region": s.get("region") or "",
+                       "startedAt": t, "lastSeenAt": t + 600000, "listenedMs": 600000}
+                  if s.get("tz"): e["tz"] = s["tz"]
+                  if s.get("cityId"): e["cityId"] = s["cityId"]
+                  items.append(e)
+          items.sort(key=lambda e: -e["startedAt"])
+          key = "hourwave.listening-log.v1"
+          mpath = os.path.join(d, "manifest.json")
+          m = json.load(open(mpath)) if os.path.exists(mpath) else {}
+          m.pop("hourwave.globe.starting.v1", None)
+          # Values over 1024 bytes live in a file named md5(key); the manifest holds null.
+          open(os.path.join(d, hashlib.md5(key.encode()).hexdigest()), "w").write(json.dumps({"v": 1, "items": items}))
+          m[key] = None
+          json.dump(m, open(mpath, "w"))
+          open(os.path.join(os.environ["RUNNER_TEMP"], "radio-ipad", "first-id"), "w").write(st[0]["id"])
+          print("seed: %d log entries for 3 stations" % len(items))
+          PY
+              then SEED_OK=1; else fail 'Could not write the listening log seed.'; fi
+            else
+              fail 'Could not read the public snapshot for the seed.'
+            fi
+          fi
+
+          # 3. Maestro: sidebar -> 足迹 -> wide views -> share the square card.
+          if [[ "$SEED_OK" == 1 ]]; then
+            export MAESTRO_CLI_NO_ANALYTICS=1 MAESTRO_CLI_ANALYSIS_NOTIFICATION_DISABLED=true
+            if curl -fsSL 'https://get.maestro.mobile.dev' | bash > "$OUT/maestro-install.log" 2>&1; then
+              export PATH="$HOME/.maestro/bin:$PATH"
+              FIRST="$(cat "$OUT/first-id")"
+              xcrun simctl launch "$UDID" "$SIM_BUNDLE_ID" > /dev/null 2>&1 || fail 'The app did not relaunch after the seed.'
+              sleep 20
+              for orient in PORTRAIT LANDSCAPE_LEFT; do
+                cat > "$OUT/wide-$orient.yaml" <<YAML
+          appId: $SIM_BUNDLE_ID
+          ---
+          - setOrientation: $orient
+          - waitForAnimationToEnd: { timeout: 3000 }
+          - extendedWaitUntil: { visible: { id: "atlas-sidebar" }, timeout: 20000 }
+          - tapOn: { id: "atlas-side-footprints" }
+          - extendedWaitUntil: { visible: { id: "atlas-footprints-total" }, timeout: 20000 }
+          - extendedWaitUntil: { visible: { id: "atlas-footprints-station-$FIRST" }, timeout: 30000 }
+          - assertVisible: { id: "atlas-footprints-side" }
+          - assertVisible: { id: "atlas-footprints-group-row" }
+          - assertVisible: { id: "atlas-passport-preview-square" }
+          - assertVisible: { id: "atlas-passport-preview-story" }
+          - assertVisible: { id: "atlas-passport-share" }
+          - assertVisible: { id: "atlas-player-bar" }
+          YAML
+                sed -i '' -e 's/^          //' "$OUT/wide-$orient.yaml"
+                if maestro --device "$UDID" test "$OUT/wide-$orient.yaml" > "$OUT/maestro-wide-$orient.log" 2>&1; then
+                  echo "wide footprints ($orient): sidebar, total, station row, group row, both previews, share button, player bar"
+                else
+                  fail "Wide footprints ($orient): a wide-window view was missing."
+                  grep -E 'FAILED|not found|Assertion|visible' "$OUT/maestro-wide-$orient.log" | grep -oE '"atlas-[a-z0-9-]+"|FAILED|not found' | head -4 || true
+                fi
+              done
+              cat > "$OUT/share.yaml" <<YAML
+          appId: $SIM_BUNDLE_ID
+          ---
+          - tapOn: { id: "atlas-passport-preview-square" }
+          - tapOn: { id: "atlas-passport-share" }
+          - waitForAnimationToEnd: { timeout: 5000 }
+          YAML
+              sed -i '' -e 's/^          //' "$OUT/share.yaml"
+              maestro --device "$UDID" test "$OUT/share.yaml" > "$OUT/maestro-share.log" 2>&1 || echo 'share: Maestro reported a failure (checked by the file below)'
+              sleep 8
+              PNG="$(find "$(container)/Library/Caches" -path '*share-passport*' -name 'hourwave-passport-square.png' 2>/dev/null | head -1)"
+              if [[ -n "$PNG" ]]; then
+                W="$(sips -g pixelWidth "$PNG" 2>/dev/null | awk '/pixelWidth/ {print $2}')"
+                H="$(sips -g pixelHeight "$PNG" 2>/dev/null | awk '/pixelHeight/ {print $2}')"
+                echo "passport export: ${W} x ${H}"
+                [[ "$W" == 1080 && "$H" == 1080 ]] || fail "The square passport card is ${W} x ${H}, not 1080 x 1080."
+              else
+                fail 'No passport card PNG was written after tapping share.'
+              fi
+              if alive; then echo 'after share: app is up'; else fail 'The app died after tapping share.'; fi
+            else
+              fail 'Maestro could not be installed.'
+            fi
+          fi
+
+          # 4. The app's own diagnostics: WARN / ERROR / [globe] lines, and the gates.
+          DIAG="$({ cat "$(container)"/Documents/diagnostics/diagnostics-previous.log "$(container)"/Documents/diagnostics/diagnostics-current.log 2>/dev/null || true; })"
+          echo '--- app diagnostics (WARN / ERROR / globe lines) ---'
+          grep -E ' (WARN|ERROR) |\[globe\]' <<<"$DIAG" | cut -c1-260 | tail -40 || true
+          if grep -qF '[globe] gpu globe failed' <<<"$DIAG"; then fail 'The GPU globe failed and the SVG globe was shown.'; fi
+          if grep -qE ' ERROR +.console. ' <<<"$DIAG"; then fail 'The app logged a console error (line above).'; fi
+          echo "globe WARN/ERROR lines: $(grep -E ' (WARN|ERROR) ' <<<"$DIAG" | grep -cF '[globe]' || true)"
+          if [[ -n "$(find "$REPORTS" -maxdepth 2 -type f -name "${APP_NAME}*.ips" -newer "$OUT/start" 2>/dev/null | head -1)" ]]; then
+            fail 'A crash report was written for the app.'
+          else
+            echo 'crash reports: none'
+          fi
+          xcrun simctl shutdown "$UDID" > /dev/null 2>&1 || true
+          rm -rf "$OUT" "$RUNNER_TEMP/DerivedData-Radio-Verify"
+          if [[ "$verdict" == 0 ]]; then echo 'iPad smoke: PASS'; else echo 'iPad smoke: FAIL'; fi
           exit "$verdict"
 
       # ---------------------------------------------------------------------
