@@ -10,6 +10,9 @@
 #   internal   : bundle, then upload it to the Play internal track as a draft release through the
 #                Android Publisher API (PLAY_SERVICE_ACCOUNT_JSON; token masked, key file deleted at once).
 #   play-check : only opens and deletes a Play edit, to check the API accepts com.readori.mail.
+#   firebase-probe : read-only. Which Firebase/FCM permissions the same service account holds on its
+#                own Google Cloud project, whether it is a Firebase project, whether the FCM API is on.
+#                Prints only HTTP codes and Google status names (no project id, token or config).
 #   internal-release : no build. Publishes the internal-track draft whose version code is
 #                computed from version + build_number (status draft -> completed), so internal
 #                testers get it. Fails without changing anything if that draft is not on the track.
@@ -32,7 +35,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, bundle, internal, internal-release, play-check]
+        options: [verify, bundle, internal, internal-release, play-check, firebase-probe]
       source_ref:
         description: 'Private readori/CloudMail branch, tag or SHA'
         required: true
@@ -68,7 +71,7 @@ concurrency:
 
 jobs:
   android:
-    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release'
+    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe'
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -374,3 +377,54 @@ jobs:
           call PUT "$API/edits/$EDIT/tracks/internal" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort 'Track update failed.'
           call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; nothing was published.'
           echo "Published version code $VC on the internal track (draft -> completed); internal testers can install it."
+
+  firebase-probe:
+    if: inputs.mode == 'firebase-probe'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Firebase / FCM probe (read-only)
+        env:
+          SA_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SA="$RUNNER_TEMP/sa.json"; printf '%s' "$SA_JSON" > "$SA"
+          KEY="$RUNNER_TEMP/sa.pem"
+          read -r EMAIL PID < <(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));open(sys.argv[2],"w").write(d["private_key"]);print(d["client_email"], d["project_id"])' "$SA" "$KEY")
+          echo "::add-mask::$EMAIL"; echo "::add-mask::$PID"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          HDR="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          CLAIMS="$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/firebase","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$EMAIL" "$NOW" "$((NOW + 1800))" | b64url)"
+          SIG="$(printf '%s.%s' "$HDR" "$CLAIMS" | openssl dgst -sha256 -sign "$KEY" -binary | b64url)"
+          rm -f "$KEY" "$SA"
+          TOKEN="$(curl -fsS --max-time 30 https://oauth2.googleapis.com/token \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$HDR.$CLAIMS.$SIG" | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')" \
+            || { echo '::error::Could not get a Google access token.'; exit 1; }
+          echo "::add-mask::$TOKEN"
+          # prints "<label>: HTTP <code> <google status> <short message without the project id>"
+          probe() {
+            local label="$1" m="$2" u="$3"; shift 3
+            local out code
+            out="$(curl -sS --max-time 60 -X "$m" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -w '\n%{http_code}' "$u" "$@")"
+            code="${out##*$'\n'}"; out="${out%$'\n'*}"
+            python3 -c 'import json,sys
+          label,code,body,pid=sys.argv[1:5]
+          try: d=json.loads(body)
+          except Exception: d={}
+          e=d.get("error") or {}
+          msg=(e.get("message") or "").replace(pid,"<project>")[:200]
+          extra=""
+          if "permissions" in d or label=="iam": extra=" granted=%s" % sorted(d.get("permissions",[]))
+          if label=="firebase-project" and code=="200": extra=" (already a Firebase project)"
+          if label=="fcm-api" and code=="200": extra=" state=%s" % d.get("state")
+          print("%s: HTTP %s %s %s%s" % (label, code, e.get("status",""), msg, extra))' "$label" "$code" "$out" "$PID"
+          }
+          PERMS='{"permissions":["resourcemanager.projects.get","firebase.projects.get","firebase.projects.update","firebase.clients.create","firebase.clients.get","serviceusage.services.enable","serviceusage.services.get","cloudmessaging.messages.create","iam.serviceAccounts.create","iam.serviceAccountKeys.create"]}'
+          probe iam POST "https://cloudresourcemanager.googleapis.com/v1/projects/$PID:testIamPermissions" -d "$PERMS"
+          probe firebase-project GET "https://firebase.googleapis.com/v1beta1/projects/$PID"
+          probe android-apps GET "https://firebase.googleapis.com/v1beta1/projects/$PID/androidApps"
+          probe fcm-api GET "https://serviceusage.googleapis.com/v1/projects/$PID/services/fcm.googleapis.com"
+          probe firebase-api GET "https://serviceusage.googleapis.com/v1/projects/$PID/services/firebase.googleapis.com"
