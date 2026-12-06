@@ -1,0 +1,229 @@
+# shopcms（栖物 QIWU 独立站）CI.
+#
+# Public CI repository -> source readori/shopcms (Astro SSR on Cloudflare Workers + D1 + R2, npm).
+# The source repo is public and keeps its own .github/workflows/verify.yml for open-source users;
+# this copy is how the owner runs CI from this dedicated repository.
+#
+#   verify : npm ci (storefront + mcp) -> isolated throwaway wrangler.jsonc -> `npm run verify`
+#            (theme sync, unit tests, astro check, theme check, build, built-CSS check, D1 integration
+#            tests on a local workerd, Stripe country data, MCP check, scaffold check).
+#   themes : (optional, on by default) every other theme in the tree must build and honour the
+#            storefront contract (`npm run verify:theme`), same as the source repo's verify.yml.
+#
+# No Cloudflare, Stripe or other credentials are used by this workflow: nothing is deployed and the
+# D1 integration tests run against a local, throwaway database.
+#
+# Trigger: workflow_dispatch ONLY (the owner clicks Run). Owner rule (2026-12-06): no run starts by
+# itself — not on push, merge, pull_request or schedule, and not from a ci-requests/ file.
+#
+# Safety rules (public repo, public logs): no pull_request triggers; actions pinned to commit SHAs;
+# TARGET_REPO_PAT (optional, only if the source becomes private) only in checkout, not persisted;
+# tool output goes to files and only summaries / the failing tail are printed; no Actions artifacts.
+name: shopcms CI
+
+run-name: shopcms CI · ${{ inputs.ref }}${{ inputs.themes && ' + themes' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'readori/shopcms branch, tag, or SHA'
+        required: true
+        default: main
+        type: string
+      themes:
+        description: 'Also verify every other theme in the tree (contract suite)'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shopcms-ci-${{ inputs.ref }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPOSITORY: readori/shopcms
+  SOURCE_PATH: source
+
+jobs:
+  verify:
+    name: Verify shopcms
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      themes: ${{ steps.discover.outputs.themes }}
+      sha: ${{ steps.layout.outputs.sha }}
+
+    steps:
+      - name: Validate input
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          [[ -n "$INPUT_REF" && "$INPUT_REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#INPUT_REF} -le 200 ]] || {
+            echo '::error::ref must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only, no leading dash).'
+            exit 64
+          }
+          echo "SOURCE_REF=$INPUT_REF" >> "$GITHUB_ENV"
+
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/shopcms
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.TARGET_REPO_PAT || github.token }}
+          path: ${{ env.SOURCE_PATH }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Check project layout (fail fast)
+        id: layout
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
+          echo "sha=$SOURCE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "Source commit: ${SOURCE_COMMIT:0:8}"
+          {
+            echo '### shopcms CI'
+            echo
+            echo "- Source: \`$SOURCE_REPOSITORY@${SOURCE_COMMIT:0:8}\` (ref \`$SOURCE_REF\`)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for f in package.json package-lock.json mcp/package-lock.json wrangler.template.jsonc scripts/themes.mjs; do
+            [[ -f "$f" ]] || { echo "::error::$f is missing at this ref."; exit 66; }
+          done
+          for s in verify verify:theme; do
+            node -e "process.exit((require('./package.json').scripts||{})['$s']?0:1)" || {
+              echo "::error::package.json must define the \"$s\" script."; exit 66; }
+          done
+          echo 'project layout: PASS'
+
+      - name: Set up Node.js (version from the source's .nvmrc)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ env.SOURCE_PATH }}/.nvmrc
+
+      - name: Install dependencies (no credentials in this step)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/npm-ci.log"
+          { npm ci --no-audit --no-fund --loglevel=error && npm ci --prefix mcp --no-audit --no-fund --loglevel=error; } > "$log" 2>&1 || {
+            echo 'npm ci failed:'; tail -n 30 "$log" | cut -c1-200; exit 1; }
+          echo "node $(node -v) · wrangler $(npx --no-install wrangler --version 2>/dev/null | tail -n 1)"
+
+      # Verification must never touch a real database: same throwaway config as the source's verify.yml.
+      - name: Create isolated Wrangler configuration
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          sed \
+            -e 's/__NAME__/minshop-check/g' \
+            -e 's/__DB_NAME__/minshop-check-db/g' \
+            -e 's/__DB_ID__/00000000-0000-0000-0000-000000000000/g' \
+            -e 's/__BUCKET__/minshop-check-images/g' \
+            -e 's/__FILES_BUCKET__/minshop-check-files/g' \
+            wrangler.template.jsonc > wrangler.jsonc
+
+      - name: Run complete verification (npm run verify)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CI: 'true'
+          NO_COLOR: '1'
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/verify.log"
+          strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$log"; }
+          if ! npm run verify > "$log" 2>&1; then
+            echo 'npm run verify failed; test summary, failing tests and the last lines:'
+            { strip | grep -E '^ *(Test Files|Tests) |FAIL |✗|error TS|\[ERROR\]' || true; } | head -40 | cut -c1-220
+            echo '----- tail -----'
+            strip | tail -n 60 | cut -c1-220
+            echo '- verify: FAIL' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          summary="$({ strip | grep -E '^ *(Test Files|Tests) ' || echo 'summary not found'; } | sed -E 's/^ +//' | tr '\n' ';')"
+          echo "verify: PASS · $summary"
+          echo "- verify: PASS · $summary" >> "$GITHUB_STEP_SUMMARY"
+
+      # Which themes exist is a property of the tree: ask the same resolver the build uses.
+      - name: Discover other themes
+        id: discover
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          WANT_THEMES: ${{ inputs.themes }}
+        run: |
+          set -euo pipefail
+          if [[ "$WANT_THEMES" != true ]]; then echo 'themes=[]' >> "$GITHUB_OUTPUT"; echo 'themes: skipped'; exit 0; fi
+          themes=$(node --input-type=module -e "
+            import { discoverThemeIds, resolveConfiguredTheme } from './scripts/themes.mjs';
+            const configured = resolveConfiguredTheme().id;
+            console.log(JSON.stringify(discoverThemeIds().filter((id) => id !== configured)));
+          ")
+          echo "other themes: $themes"
+          echo "themes=$themes" >> "$GITHUB_OUTPUT"
+
+  themes:
+    name: Verify theme (${{ matrix.theme }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: verify
+    if: needs.verify.outputs.themes != '' && needs.verify.outputs.themes != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        theme: ${{ fromJSON(needs.verify.outputs.themes) }}
+
+    steps:
+      - name: Checkout source (same commit as the verify job)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/shopcms
+          ref: ${{ needs.verify.outputs.sha }}
+          token: ${{ secrets.TARGET_REPO_PAT || github.token }}
+          path: ${{ env.SOURCE_PATH }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Node.js (version from the source's .nvmrc)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ env.SOURCE_PATH }}/.nvmrc
+
+      - name: Install, configure and verify the theme
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CI: 'true'
+          NO_COLOR: '1'
+          THEME: ${{ matrix.theme }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/theme.log"
+          npm ci --no-audit --no-fund --loglevel=error > "$log" 2>&1 || { echo 'npm ci failed:'; tail -n 30 "$log" | cut -c1-200; exit 1; }
+          sed \
+            -e 's/__NAME__/minshop-check/g' \
+            -e 's/__DB_NAME__/minshop-check-db/g' \
+            -e 's/__DB_ID__/00000000-0000-0000-0000-000000000000/g' \
+            -e 's/__BUCKET__/minshop-check-images/g' \
+            -e 's/__FILES_BUCKET__/minshop-check-files/g' \
+            wrangler.template.jsonc > wrangler.jsonc
+          if ! npm run verify:theme > "$log" 2>&1; then
+            echo "theme $THEME failed; last lines:"; sed -E 's/\x1b\[[0-9;]*m//g' "$log" | tail -n 60 | cut -c1-220
+            exit 1
+          fi
+          echo "theme $THEME: PASS"
+          echo "- theme \`$THEME\`: PASS" >> "$GITHUB_STEP_SUMMARY"
