@@ -1,0 +1,326 @@
+# shopcms deploy: verify the store (readori/shopcms, 栖物 QIWU) and publish it to Cloudflare as one
+# Worker (storefront /, Chinese storefront /zh, admin /admin) with its D1 database and two R2 buckets,
+# on the account's workers.dev subdomain. Mirrors the source repo's own .github/workflows/deploy.yml,
+# which stays in the source for open-source users; this copy runs with the credentials of this repo.
+#
+#   gate    : npm ci (storefront + mcp) -> isolated throwaway wrangler.jsonc -> `npm run verify`
+#             (no Cloudflare credential in scope).
+#   deploy  : scripts/ci-provision.sh (find or create D1 + R2 by name, render wrangler.jsonc from
+#             wrangler.template.jsonc) -> remote D1 migrations -> seed the admin password (only if
+#             none exists) -> `npm run deploy` -> create AUTH_SECRET / SECRETS_KEK if missing (never
+#             replaced: rotating SECRETS_KEK would make the vault-stored payment keys unreadable) ->
+#             live checks.
+# Every step is idempotent: re-running never recreates resources, never overwrites an admin password
+# changed in the dashboard and never rotates existing Worker secrets.
+#
+# Only commits on readori/shopcms main can be deployed (production).
+#
+# Secrets of this repo: CLOUDFLARE_API_TOKEN (Workers edit + D1 edit + R2 edit), CLOUDFLARE_ACCOUNT_ID
+# (secret or variable); SHOPCMS_ADMIN_PASSWORD (>= 12 characters, strongly recommended: without it
+# /admin/setup is open on a fresh store until claimed); optional SHOPCMS_CACHE_PURGE_SECRET (only when
+# cache.cross_version_cache is enabled); optional TARGET_REPO_PAT (only if the source becomes private).
+# Optional variables (defaults in the source's scripts/ci-provision.sh): SHOPCMS_WORKER_NAME
+# (qiwu-shop), SHOPCMS_D1_NAME, SHOPCMS_R2_BUCKET, SHOPCMS_R2_FILES_BUCKET, SHOPCMS_STORE_NAME,
+# SHOPCMS_TIME_ZONE, SHOPCMS_D1_LOCATION. Renaming creates NEW resources; data is not migrated.
+#
+# Trigger: workflow_dispatch ONLY (the owner clicks Run). Owner rule (2026-12-06): no run starts by
+# itself — not on push, merge, pull_request or schedule, and not from a ci-requests/ file.
+#
+# Safety rules (public repo, public logs): no pull_request triggers; actions pinned to commit SHAs;
+# wrangler pinned by the source's package-lock; Cloudflare secrets only on the steps that call
+# Cloudflare; the account id, database id and workers.dev subdomain are masked or redacted; tool
+# output goes to files and only summaries / redacted error lines are printed; no Actions artifacts.
+name: shopcms deploy
+
+run-name: shopcms deploy · ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'readori/shopcms commit to deploy: main, or a SHA that is on main'
+        required: true
+        default: main
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: shopcms-deploy
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPOSITORY: readori/shopcms
+  SOURCE_PATH: source
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  deploy:
+    name: Verify and deploy shopcms (production)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Validate input and credentials
+        shell: bash
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$INPUT_REF" && "$INPUT_REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#INPUT_REF} -le 200 ]] || {
+            echo '::error::ref must be main or a commit SHA (letters, digits, . _ / - only, no leading dash).'
+            exit 64
+          }
+          [[ -n "${CF_TOKEN:-}" && -n "${CF_ACCOUNT:-}" ]] || { echo '::error::Missing CLOUDFLARE_API_TOKEN or CLOUDFLARE_ACCOUNT_ID.'; exit 78; }
+          echo "SOURCE_REF=$INPUT_REF" >> "$GITHUB_ENV"
+
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/shopcms
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.TARGET_REPO_PAT || github.token }}
+          path: ${{ env.SOURCE_PATH }}
+          fetch-depth: 0
+          persist-credentials: false
+          clean: true
+
+      - name: Check the commit is on main and has the deploy scripts
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          SOURCE_COMMIT="$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD origin/main || {
+            echo "::error::${SOURCE_COMMIT:0:8} is not on readori/shopcms main. Only main is deployed to production; merge first."
+            exit 64
+          }
+          for f in package-lock.json mcp/package-lock.json wrangler.template.jsonc scripts/ci-provision.sh scripts/ci-seed-admin.mjs scripts/deploy.mjs; do
+            [[ -f "$f" ]] || { echo "::error::$f is missing at this commit (the one-click deploy scripts are not on main yet)."; exit 66; }
+          done
+          echo "SOURCE_SHORT=${SOURCE_COMMIT:0:8}" >> "$GITHUB_ENV"
+          echo "Source commit: ${SOURCE_COMMIT:0:8} (on main)"
+          {
+            echo '### shopcms deploy (production)'
+            echo
+            echo "- Source: \`$SOURCE_REPOSITORY@${SOURCE_COMMIT:0:8}\` (ref \`$SOURCE_REF\`, on main)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Set up Node.js (version from the source's .nvmrc)
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: ${{ env.SOURCE_PATH }}/.nvmrc
+
+      - name: Install dependencies (no credentials in this step)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/npm-ci.log"
+          { npm ci --no-audit --no-fund --loglevel=error && npm ci --prefix mcp --no-audit --no-fund --loglevel=error; } > "$log" 2>&1 || {
+            echo 'npm ci failed:'; tail -n 30 "$log" | cut -c1-200; exit 1; }
+          echo "node $(node -v) · wrangler $(npx --no-install wrangler --version 2>/dev/null | tail -n 1)"
+
+      - name: Gate - npm run verify (throwaway config, no credentials)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CI: 'true'
+          NO_COLOR: '1'
+        run: |
+          set -euo pipefail
+          sed \
+            -e 's/__NAME__/minshop-check/g' \
+            -e 's/__DB_NAME__/minshop-check-db/g' \
+            -e 's/__DB_ID__/00000000-0000-0000-0000-000000000000/g' \
+            -e 's/__BUCKET__/minshop-check-images/g' \
+            -e 's/__FILES_BUCKET__/minshop-check-files/g' \
+            wrangler.template.jsonc > wrangler.jsonc
+          log="$RUNNER_TEMP/verify.log"
+          strip() { sed -E 's/\x1b\[[0-9;]*m//g' "$log"; }
+          if ! npm run verify > "$log" 2>&1; then
+            echo 'npm run verify failed; nothing was deployed. Summary and last lines:'
+            { strip | grep -E '^ *(Test Files|Tests) |FAIL |error TS|\[ERROR\]' || true; } | head -40 | cut -c1-220
+            echo '----- tail -----'
+            strip | tail -n 60 | cut -c1-220
+            exit 1
+          fi
+          summary="$({ strip | grep -E '^ *(Test Files|Tests) ' || echo 'summary not found'; } | sed -E 's/^ +//' | tr '\n' ';')"
+          echo "verify: PASS · $summary"
+          echo "- gate \`npm run verify\`: PASS · $summary" >> "$GITHUB_STEP_SUMMARY"
+          rm -rf dist wrangler.jsonc
+
+      - name: Provision Cloudflare resources (find or create D1 + R2, render wrangler.jsonc)
+        id: provision
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CF_WORKER_NAME: ${{ vars.SHOPCMS_WORKER_NAME }}
+          CF_D1_NAME: ${{ vars.SHOPCMS_D1_NAME }}
+          CF_R2_BUCKET: ${{ vars.SHOPCMS_R2_BUCKET }}
+          CF_R2_FILES_BUCKET: ${{ vars.SHOPCMS_R2_FILES_BUCKET }}
+          CF_STORE_NAME: ${{ vars.SHOPCMS_STORE_NAME }}
+          CF_TIME_ZONE: ${{ vars.SHOPCMS_TIME_ZONE }}
+          CF_D1_LOCATION: ${{ vars.SHOPCMS_D1_LOCATION }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          redact() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
+          log="$RUNNER_TEMP/provision.log"
+          if ! bash scripts/ci-provision.sh > "$log" 2>&1; then
+            echo 'provisioning failed (ids, URLs and emails redacted):'
+            { grep -E '::error::|\[ERROR\]|code: [0-9]+|✗' "$log" || tail -n 20 "$log"; } | redact | cut -c1-220 | head -20
+            exit 1
+          fi
+          id="$(grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' wrangler.jsonc | head -n 1 || true)"
+          if [[ -n "$id" ]]; then echo "::add-mask::$id"; fi
+          grep -E '^▸|^  (exists|missing|not found|using)|^✓' "$log" | redact | cut -c1-160
+          echo "- resources: $(grep '^✓' "$log" | redact | sed 's/^✓ //')" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply D1 migrations
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/migrate.log"
+          if ! CI=true npx --no-install wrangler d1 migrations apply DB --remote > "$log" 2>&1; then
+            echo 'migrations failed; error codes only:'
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+|SQLITE_[A-Z_]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20
+            exit 1
+          fi
+          files="$(grep -oE '[0-9]{4}_[a-z0-9_]+\.sql' "$log" | sort -u | tr '\n' ' ' || true)"
+          echo "D1 migrations: OK (${files:-nothing new to apply})"
+          echo "- D1 migrations: OK (${files:-nothing new})" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Seed the admin password (only if none exists)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          QIWU_ADMIN_PASSWORD: ${{ secrets.SHOPCMS_ADMIN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${QIWU_ADMIN_PASSWORD:-}" ]]; then
+            echo '::warning title=Admin not locked::SHOPCMS_ADMIN_PASSWORD is not set. Open /admin/setup on the store right away, or add the secret and run again.'
+            echo '- admin password: not seeded (SHOPCMS_ADMIN_PASSWORD missing)' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          umask 077
+          sql="$RUNNER_TEMP/seed-admin.sql"
+          trap 'rm -f "$sql"' EXIT
+          node --experimental-strip-types scripts/ci-seed-admin.mjs "$sql"
+          CI=true npx --no-install wrangler d1 execute DB --remote --file "$sql" > "$RUNNER_TEMP/seed.log" 2>&1 || {
+            echo 'seeding failed; error codes only:'
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+|SQLITE_[A-Z_]+' "$RUNNER_TEMP/seed.log" || echo 'no error code found'; } | sort | uniq -c | head -20
+            exit 1; }
+          echo '- admin password: seeded if none existed (a password changed in the dashboard is kept)' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and deploy the Worker
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CACHE_PURGE_SECRET: ${{ secrets.SHOPCMS_CACHE_PURGE_SECRET }}
+        run: |
+          set -euo pipefail
+          redact() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
+          log="$RUNNER_TEMP/deploy.log"
+          if ! npm run deploy > "$log" 2>&1; then
+            echo 'deploy failed; error lines (ids, URLs and emails redacted):'
+            { grep -E '\[ERROR\]|error|Error|A request to the Cloudflare API|code: [0-9]+' "$log" || tail -n 30 "$log"; } | redact | cut -c1-220 | head -30
+            exit 1
+          fi
+          { grep -E 'Deploying theme|Uploaded|Deployed|Current Version|cache purged' "$log" || true; } | redact | cut -c1-160
+          echo "- deploy (source ${SOURCE_SHORT}): OK" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Create missing Worker secrets (never replaced)
+        shell: bash
+        working-directory: ${{ env.SOURCE_PATH }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER: ${{ steps.provision.outputs.worker_name }}
+        run: |
+          set -euo pipefail
+          [[ "$WORKER" =~ ^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$ ]] || { echo '::error::Unexpected worker name.'; exit 1; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER/secrets"
+          curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api" > "$RUNNER_TEMP/secrets.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/secrets.json")" == true && "$(jq -r '.result | type' "$RUNNER_TEMP/secrets.json")" == array ]] || {
+            echo '::error::Could not read the Worker secret list; refusing to touch secrets.'; exit 1; }
+          umask 077
+          file="$RUNNER_TEMP/new-secrets.json"
+          trap 'rm -f "$file" "$file.tmp"' EXIT
+          echo '{}' > "$file"
+          created=()
+          for name in AUTH_SECRET SECRETS_KEK; do
+            if jq -e --arg n "$name" '.result[] | select(.name == $n)' "$RUNNER_TEMP/secrets.json" > /dev/null; then
+              continue
+            fi
+            v="$(openssl rand -base64 32 | tr -d '\n')"
+            echo "::add-mask::$v"
+            jq --arg n "$name" --arg v "$v" '. + {($n): $v}' "$file" > "$file.tmp" && mv "$file.tmp" "$file"
+            unset v
+            created+=("$name")
+          done
+          if (( ${#created[@]} == 0 )); then
+            echo 'secrets: AUTH_SECRET and SECRETS_KEK already set (kept)'
+            echo '- Worker secrets: already set (kept, never rotated)' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          log="$RUNNER_TEMP/secret.log"
+          if ! npx --no-install wrangler secret bulk "$file" --name "$WORKER" > "$log" 2>&1; then
+            echo 'secret bulk failed; error codes only:'
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20
+            exit 1
+          fi
+          echo "secrets: created ${created[*]} (values never printed)"
+          echo "- Worker secrets created: ${created[*]}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Check the live store
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          WORKER: ${{ steps.provision.outputs.worker_name }}
+          HAS_ADMIN_PW: ${{ secrets.SHOPCMS_ADMIN_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" > "$RUNNER_TEMP/subdomain.json"
+          sub="$(jq -r '.result.subdomain // empty' "$RUNNER_TEMP/subdomain.json")"
+          [[ -n "$sub" && "$sub" =~ ^[a-z0-9-]+$ ]] || { echo '::error::No workers.dev subdomain on the account (open Workers & Pages once in the dashboard).'; exit 1; }
+          echo "::add-mask::$sub"
+          site="https://$WORKER.$sub.workers.dev"
+          fail=0
+          check() { # path, label
+            local c=000
+            for i in $(seq 1 12); do
+              c="$(curl -sL -o /dev/null -w '%{http_code}' --max-time 20 "$site$1" || echo 000)"
+              [[ "$c" == 200 ]] && break; sleep 10
+            done
+            echo "$2: HTTP $c"
+            echo "- $2: HTTP $c" >> "$GITHUB_STEP_SUMMARY"
+            [[ "$c" == 200 ]] || fail=1
+          }
+          check / 'storefront /'
+          check /zh 'Chinese storefront /zh'
+          check /sitemap.xml 'sitemap.xml'
+          {
+            echo "- Store: https://$WORKER.<account workers.dev subdomain>.workers.dev (subdomain masked in public logs); Chinese at /zh, admin at /admin"
+            if [[ "$HAS_ADMIN_PW" == true ]]; then
+              echo '- Admin login: the SHOPCMS_ADMIN_PASSWORD secret (change it in Admin → Settings after the first login)'
+            else
+              echo '- ⚠️ No SHOPCMS_ADMIN_PASSWORD: open /admin/setup now to claim the admin'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          (( fail == 0 )) || { echo '::error::A live check failed.'; exit 1; }
