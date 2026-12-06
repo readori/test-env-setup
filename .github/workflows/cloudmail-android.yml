@@ -19,6 +19,9 @@
 #                description) and its graphics (icon, feature graphic, phone screenshots) with the
 #                files under mail-android/play/ at source_ref, in one committed edit. Nothing is
 #                submitted for review and no release changes.
+#   production-draft : no build. Puts the version code from version + build_number (already
+#                uploaded, e.g. by internal) on the production track as a DRAFT release with first
+#                release notes. Sending it for review stays a separate, deliberate step.
 #   internal-release : no build. Publishes the internal-track draft whose version code is
 #                computed from version + build_number (status draft -> completed), so internal
 #                testers get it. Fails without changing anything if that draft is not on the track.
@@ -41,7 +44,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, bundle, internal, internal-release, play-check, play-status, listing-upload, firebase-probe]
+        options: [verify, bundle, internal, internal-release, production-draft, play-check, play-status, listing-upload, firebase-probe]
       source_ref:
         description: 'Private readori/CloudMail branch, tag or SHA'
         required: true
@@ -77,7 +80,7 @@ concurrency:
 
 jobs:
   android:
-    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe' && inputs.mode != 'play-status' && inputs.mode != 'listing-upload'
+    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe' && inputs.mode != 'play-status' && inputs.mode != 'listing-upload' && inputs.mode != 'production-draft'
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -313,7 +316,7 @@ jobs:
           echo "Uploaded version code $UP to internal (draft)."
 
   play-check:
-    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release' || inputs.mode == 'play-status' || inputs.mode == 'listing-upload'
+    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release' || inputs.mode == 'play-status' || inputs.mode == 'listing-upload' || inputs.mode == 'production-draft'
     name: Play ${{ inputs.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -337,7 +340,7 @@ jobs:
           BUILD: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
-          if [[ "$MODE" == internal-release ]]; then
+          if [[ "$MODE" == internal-release || "$MODE" == production-draft ]]; then
             [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo '::error::version must be x.y.z'; exit 64; }
             VC=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 10000 + BASH_REMATCH[3] * 100 ))
             [[ "$BUILD" =~ ^[0-9]+$ ]] && (( BUILD >= 1 && BUILD <= 99 )) || { echo '::error::build_number 1..99'; exit 64; }
@@ -375,6 +378,16 @@ jobs:
           EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
             || { echo '::error::Could not open a Play edit.'; exit 1; }
           abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
+          if [[ "$MODE" == production-draft ]]; then
+            BODY="$(python3 -c 'import json,sys
+          vc,name=sys.argv[1],sys.argv[2]
+          notes=[{"language":"en-US","text":"First release of CF Mail for Android."},{"language":"zh-CN","text":"CF Mail Android 首个版本。"}]
+          print(json.dumps({"track":"production","releases":[{"name":name,"versionCodes":[vc],"status":"draft","releaseNotes":notes}]}))' "$VC" "$VERSION ($BUILD)")"
+            call PUT "$API/edits/$EDIT/tracks/production" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort "Production track update failed (is version code $VC uploaded?)."
+            call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; production is unchanged.'
+            echo "Production draft created with version code $VC. Not sent for review."
+            exit 0
+          fi
           if [[ "$MODE" == listing-upload ]]; then
             PLAY="$GITHUB_WORKSPACE/mail-android/play"
             UP="https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/com.readori.mail/edits/$EDIT/listings"
