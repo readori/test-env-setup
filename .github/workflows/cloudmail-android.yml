@@ -13,6 +13,8 @@
 #   firebase-probe : read-only. Which Firebase/FCM permissions the same service account holds on its
 #                own Google Cloud project, whether it is a Firebase project, whether the FCM API is on.
 #                Prints only HTTP codes and Google status names (no project id, token or config).
+#   play-status : read-only. Store listing languages (text lengths only), graphic counts per type,
+#                and every track's releases/status; the edit is deleted, nothing changes.
 #   internal-release : no build. Publishes the internal-track draft whose version code is
 #                computed from version + build_number (status draft -> completed), so internal
 #                testers get it. Fails without changing anything if that draft is not on the track.
@@ -35,7 +37,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, bundle, internal, internal-release, play-check, firebase-probe]
+        options: [verify, bundle, internal, internal-release, play-check, play-status, firebase-probe]
       source_ref:
         description: 'Private readori/CloudMail branch, tag or SHA'
         required: true
@@ -71,7 +73,7 @@ concurrency:
 
 jobs:
   android:
-    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe'
+    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe' && inputs.mode != 'play-status'
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -307,7 +309,7 @@ jobs:
           echo "Uploaded version code $UP to internal (draft)."
 
   play-check:
-    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release'
+    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release' || inputs.mode == 'play-status'
     name: Play ${{ inputs.mode }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -357,6 +359,30 @@ jobs:
           }
           EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
             || { echo '::error::Could not open a Play edit.'; exit 1; }
+          if [[ "$MODE" == play-status ]]; then
+            LISTINGS="$(call GET "$API/edits/$EDIT/listings")" || LISTINGS='{}'
+            python3 -c 'import json,sys
+          d=json.loads(sys.argv[1])
+          for l in d.get("listings",[]):
+              print("listing %s: title=%d short=%d full=%d chars" % (l.get("language"), len(l.get("title","")), len(l.get("shortDescription","")), len(l.get("fullDescription",""))))
+          if not d.get("listings"): print("listing: none")' "$LISTINGS"
+            for LANG in $(python3 -c 'import json,sys;print(" ".join(l["language"] for l in json.loads(sys.argv[1]).get("listings",[])))' "$LISTINGS"); do
+              for T in icon featureGraphic phoneScreenshots sevenInchScreenshots tenInchScreenshots; do
+                N="$(call GET "$API/edits/$EDIT/listings/$LANG/$T" | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("images",[])))' || echo '?')"
+                echo "images $LANG $T: $N"
+              done
+            done
+            DETAILS="$(call GET "$API/edits/$EDIT/details")" || DETAILS='{}'
+            python3 -c 'import json,sys
+          d=json.loads(sys.argv[1]); print("details: defaultLanguage=%s contactEmail=%s contactWebsite=%s" % (d.get("defaultLanguage"), bool(d.get("contactEmail")), bool(d.get("contactWebsite"))))' "$DETAILS"
+            TRACKS="$(call GET "$API/edits/$EDIT/tracks")" || TRACKS='{}'
+            python3 -c 'import json,sys
+          for t in json.loads(sys.argv[1]).get("tracks",[]):
+              rs=t.get("releases",[])
+              print("track %s: %s" % (t.get("track"), "; ".join("%s %s %s" % (r.get("name",""), r.get("versionCodes",[]), r.get("status")) for r in rs) or "empty"))' "$TRACKS"
+            call DELETE "$API/edits/$EDIT" > /dev/null || true
+            exit 0
+          fi
           if [[ "$MODE" == play-check ]]; then
             call DELETE "$API/edits/$EDIT" > /dev/null || true
             echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
