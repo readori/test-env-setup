@@ -15,6 +15,10 @@
 #                Prints only HTTP codes and Google status names (no project id, token or config).
 #   play-status : read-only. Store listing languages (text lengths only), graphic counts per type,
 #                and every track's releases/status; the edit is deleted, nothing changes.
+#   listing-upload : no build. Replaces the store listing (en-US, zh-CN: title, short and full
+#                description) and its graphics (icon, feature graphic, phone screenshots) with the
+#                files under mail-android/play/ at source_ref, in one committed edit. Nothing is
+#                submitted for review and no release changes.
 #   internal-release : no build. Publishes the internal-track draft whose version code is
 #                computed from version + build_number (status draft -> completed), so internal
 #                testers get it. Fails without changing anything if that draft is not on the track.
@@ -37,7 +41,7 @@ on:
         required: true
         default: verify
         type: choice
-        options: [verify, bundle, internal, internal-release, play-check, play-status, firebase-probe]
+        options: [verify, bundle, internal, internal-release, play-check, play-status, listing-upload, firebase-probe]
       source_ref:
         description: 'Private readori/CloudMail branch, tag or SHA'
         required: true
@@ -73,7 +77,7 @@ concurrency:
 
 jobs:
   android:
-    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe' && inputs.mode != 'play-status'
+    if: inputs.mode != 'play-check' && inputs.mode != 'internal-release' && inputs.mode != 'firebase-probe' && inputs.mode != 'play-status' && inputs.mode != 'listing-upload'
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -309,11 +313,22 @@ jobs:
           echo "Uploaded version code $UP to internal (draft)."
 
   play-check:
-    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release' || inputs.mode == 'play-status'
+    if: inputs.mode == 'play-check' || inputs.mode == 'internal-release' || inputs.mode == 'play-status' || inputs.mode == 'listing-upload'
     name: Play ${{ inputs.mode }}
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
+      - name: Checkout store listing files
+        if: inputs.mode == 'listing-upload'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/CloudMail
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: mail-android/play
+
       - name: Play API (${{ inputs.mode }})
         env:
           PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
@@ -359,6 +374,36 @@ jobs:
           }
           EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
             || { echo '::error::Could not open a Play edit.'; exit 1; }
+          abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
+          if [[ "$MODE" == listing-upload ]]; then
+            PLAY="$GITHUB_WORKSPACE/mail-android/play"
+            UP="https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/com.readori.mail/edits/$EDIT/listings"
+            for LANG in en-US zh-CN; do
+              D="$PLAY/listing/$LANG"
+              BODY="$(python3 -c 'import json,sys,os
+          d,lang=sys.argv[1],sys.argv[2]
+          r=lambda n: open(os.path.join(d,n),encoding="utf-8").read().strip()
+          t,sd,fd=r("title.txt"),r("short_description.txt"),r("full_description.txt")
+          if not (0<len(t)<=30 and 0<len(sd)<=80 and 0<len(fd)<=4000): sys.exit("listing %s out of Play limits: %d/%d/%d" % (lang,len(t),len(sd),len(fd)))
+          print(json.dumps({"language":lang,"title":t,"shortDescription":sd,"fullDescription":fd}))' "$D" "$LANG")" || abort "Listing text for $LANG is missing or too long."
+              call PUT "$API/edits/$EDIT/listings/$LANG" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort "Listing update failed for $LANG."
+              FG="$PLAY/graphics/feature-graphic-en.png"; [[ "$LANG" == zh-CN ]] && FG="$PLAY/graphics/feature-graphic-zh.png"
+              for T in icon featureGraphic phoneScreenshots; do
+                call DELETE "$API/edits/$EDIT/listings/$LANG/$T" > /dev/null || abort "Could not clear $T for $LANG."
+              done
+              call POST "$UP/$LANG/icon?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$PLAY/graphics/icon-512.png" > /dev/null || abort "Icon upload failed ($LANG)."
+              call POST "$UP/$LANG/featureGraphic?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$FG" > /dev/null || abort "Feature graphic upload failed ($LANG)."
+              N=0
+              for SHOT in "$PLAY"/screenshots/phone/*.png; do
+                call POST "$UP/$LANG/phoneScreenshots?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$SHOT" > /dev/null || abort "Screenshot upload failed ($LANG, $(basename "$SHOT"))."
+                N=$((N + 1))
+              done
+              echo "listing $LANG: text, icon, feature graphic, $N phone screenshots staged"
+            done
+            call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; the store listing is unchanged.'
+            echo 'Store listing committed (en-US, zh-CN). Nothing was submitted for review.'
+            exit 0
+          fi
           if [[ "$MODE" == play-status ]]; then
             LISTINGS="$(call GET "$API/edits/$EDIT/listings")" || LISTINGS='{}'
             python3 -c 'import json,sys
@@ -390,7 +435,6 @@ jobs:
           fi
           # internal-release: flip the draft holding $VC to completed; other releases are kept, except
           # older completed ones, which a new completed release replaces on the track anyway.
-          abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
           TRACK="$(call GET "$API/edits/$EDIT/tracks/internal")" || abort 'Could not read the internal track.'
           BODY="$(python3 -c 'import json,sys
           t=json.loads(sys.argv[1]); vc=sys.argv[2]; hit=False
