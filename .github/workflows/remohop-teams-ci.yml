@@ -103,17 +103,18 @@ jobs:
           go version
           head="$(git rev-parse --short HEAD)"
           cd upstream
-          # All of main's commits (treeless, and the fetch stops at the commit upstream/ has), so the
-          # ancestry check below sees however far back on main it is. No shallow tag fetch: its depth-1
-          # boundaries would cut main's history short. The tag is looked up with ls-remote instead.
-          git fetch -q --no-tags --filter=tree:0 origin '+refs/heads/main:refs/remotes/origin/main'
+          # The submodule checkout is a depth-1 clone: main's tip and the tags are shallow there, so
+          # its own history cannot say whether upstream/ is on main. Ask a separate treeless clone of
+          # main (all of main's commits, no file contents), and look the tag up with ls-remote.
           sha="$(git rev-parse HEAD)"
           tag="$(git ls-remote --tags origin 'refs/tags/v*' | awk -v h="$sha" '$1==h && t=="" {t=$2; sub(/^refs\/tags\//,"",t); sub(/\^\{\}$/,"",t)} END {print t}')"
+          main="$RUNNER_TEMP/remohop-main.git"
+          git clone -q --bare --filter=tree:0 --single-branch --branch main "$(git remote get-url origin)" "$main"
           { echo "### RemoHop Teams CI"; echo; echo "- Source: \`$SOURCE_REPOSITORY@$head\` (ref \`$SOURCE_REF\`)"; echo "- upstream: \`${tag:-$(git rev-parse --short HEAD)}\`"; echo "- $(go version)"; } >> "$GITHUB_STEP_SUMMARY"
           # A release tag, or (while developing) a commit on RemoHop's main.
           if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "upstream = $tag"
-          elif git merge-base --is-ancestor HEAD origin/main; then
+          elif git -C "$main" merge-base --is-ancestor "$sha" main 2>/dev/null; then
             echo "::notice::upstream/ is $(git rev-parse --short HEAD) on RemoHop main, not a release tag (fine for development, not for a release)"
           else
             echo "::error::upstream/ must point at a RemoHop release tag or a commit on RemoHop main (it is $(git rev-parse --short HEAD))"; exit 1
