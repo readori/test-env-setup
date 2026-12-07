@@ -103,9 +103,12 @@ jobs:
           go version
           head="$(git rev-parse --short HEAD)"
           cd upstream
-          git fetch -q --depth 1 origin 'refs/tags/v*:refs/tags/v*' 2>/dev/null || true
-          git fetch -q --depth 200 origin '+refs/heads/main:refs/remotes/origin/main'
-          tag="$(git describe --tags --exact-match HEAD 2>/dev/null || true)"
+          # All of main's commits (treeless, and the fetch stops at the commit upstream/ has), so the
+          # ancestry check below sees however far back on main it is. No shallow tag fetch: its depth-1
+          # boundaries would cut main's history short. The tag is looked up with ls-remote instead.
+          git fetch -q --no-tags --filter=tree:0 origin '+refs/heads/main:refs/remotes/origin/main'
+          sha="$(git rev-parse HEAD)"
+          tag="$(git ls-remote --tags origin 'refs/tags/v*' | awk -v h="$sha" '$1==h && t=="" {t=$2; sub(/^refs\/tags\//,"",t); sub(/\^\{\}$/,"",t)} END {print t}')"
           { echo "### RemoHop Teams CI"; echo; echo "- Source: \`$SOURCE_REPOSITORY@$head\` (ref \`$SOURCE_REF\`)"; echo "- upstream: \`${tag:-$(git rev-parse --short HEAD)}\`"; echo "- $(go version)"; } >> "$GITHUB_STEP_SUMMARY"
           # A release tag, or (while developing) a commit on RemoHop's main.
           if [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
