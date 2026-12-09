@@ -14,8 +14,9 @@
 #             probe that makes the hardened binary load system frameworks at run time.
 #   app     : (refs that have packaging/quick/build.sh) build RemoHop.app (cmd/remohop-quick, universal,
 #             LICENSE/NOTICE/THIRD_PARTY_LICENSES.txt in Contents/Resources) -> codesign the bundle
-#             (Developer ID, hardened runtime, timestamp, no entitlements, identifier com.remohop.quick
-#             from Info.plist) -> notarize a ditto zip -> staple the ticket to the bundle -> zip it again
+#             (Developer ID, hardened runtime, timestamp, identifier com.remohop.quick from Info.plist;
+#             no entitlements, except audio-input on refs with packaging/quick/RemoHop.entitlements)
+#             -> notarize a ditto zip -> staple the ticket to the bundle -> zip it again
 #             with ditto (RemoHop-macos.zip) -> verify: strict deep signature, stapler validate,
 #             spctl --assess --type execute (Notarized Developer ID), a quarantined copy unpacked from
 #             the zip passes Gatekeeper and runs, the app's UI server answers (quick --no-open), and
@@ -347,7 +348,9 @@ jobs:
           grep -q 'flags=.*runtime' <<<"$INFO" || { echo '::error::the signature does not have the hardened runtime flag.'; exit 1; }
           grep -q '^Timestamp=' <<<"$INFO" || { echo '::error::the signature has no secure timestamp.'; exit 1; }
           grep -q '^Authority=Developer ID Application' <<<"$INFO" || { echo '::error::not signed by a Developer ID Application certificate.'; exit 1; }
-          if grep -q '<key>' <<<"$INFO"; then echo '::error::the signature carries entitlements; none are expected.'; exit 1; fi
+          # --xml: without it codesign prints its own text form ([Dict] [Key] ...), which has no <key>.
+          ENTS="$(codesign -d --entitlements - --xml "$OUT/remohop" 2>/dev/null | grep -o '<key>[^<]*</key>' || true)"
+          [[ -z "$ENTS" ]] || { echo "::error::the signature carries entitlements; none are expected: $ENTS"; exit 1; }
           # Both slices are signed (lipo -create before signing; codesign signs each).
           for arch in arm64 x86_64; do
             codesign --verify --strict --arch "$arch" "$OUT/remohop" || { echo "::error::the $arch slice does not verify."; exit 1; }
@@ -356,7 +359,10 @@ jobs:
           echo '- Signature: Developer ID Application, hardened runtime, secure timestamp, no entitlements, both slices verify (`codesign --verify --strict`)' >> "$GITHUB_STEP_SUMMARY"
 
       # The bundle is signed as a whole (main program + sealed Info.plist and resources), once, with
-      # the same rules as the CLI: hardened runtime, timestamp, no entitlements. It is the same
+      # the same rules as the CLI: hardened runtime, timestamp. Entitlements: none, except on refs
+      # that have packaging/quick/RemoHop.entitlements (Talk, the microphone): then both apps carry
+      # exactly com.apple.security.device.audio-input = true, which the hardened runtime needs
+      # before macOS lets the app ask for the microphone. The CLI stays without. It is the same
       # program as remohop plus the quick-support page: it is not sandboxed, it starts only Apple's
       # own tools (osascript for the approval dialog, open, defaults) and a browser, and the Screen
       # Recording and Accessibility prompts are TCC permissions, not entitlements. The identifier
@@ -366,7 +372,21 @@ jobs:
         if: env.APP != ''
         run: |
           set -euo pipefail
-          codesign --force --sign "$SIGN_HASH" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp \
+          ENTF="$GITHUB_WORKSPACE/source/packaging/quick/RemoHop.entitlements"
+          ENT=(); WANT=''; ENTDESC='none'
+          if [[ -f "$ENTF" ]]; then
+            ENT=(--entitlements "$ENTF"); WANT='<key>com.apple.security.device.audio-input</key><true/>'; ENTDESC='audio-input only'
+            echo "entitlements: packaging/quick/RemoHop.entitlements"
+          fi
+          # Exactly the expected entitlements (the XML form; codesign's default text form has no <key>).
+          check_ents() {
+            local x got
+            x="$(codesign -d --entitlements - --xml "$1" 2>/dev/null | tr -d '\n\t' || true)"
+            got="$(grep -o '<key>[^<]*</key><[a-z]*/>' <<<"$x" | tr -d '\n' || true)"
+            [[ "$got" == "$WANT" && "$(grep -o '<key>' <<<"$x" | wc -l | tr -d ' ')" == "$([[ -n "$WANT" ]] && echo 1 || echo 0)" ]] \
+              || { echo "::error::$2 carries entitlements '$got'; expected '${WANT:-none}'."; exit 1; }
+          }
+          codesign --force --sign "$SIGN_HASH" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp ${ENT[@]+"${ENT[@]}"} \
             "$APP" > "$RUNNER_TEMP/codesign-app.log" 2>&1 \
             || { cut -c1-300 "$RUNNER_TEMP/codesign-app.log" | tail -n 10; echo '::error::codesign of RemoHop.app failed.'; exit 1; }
           codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" | cut -c1-200
@@ -377,14 +397,14 @@ jobs:
           grep -q '^Timestamp=' <<<"$INFO" || { echo '::error::the app signature has no secure timestamp.'; exit 1; }
           grep -q '^Authority=Developer ID Application' <<<"$INFO" || { echo '::error::the app is not signed by a Developer ID Application certificate.'; exit 1; }
           grep -q '^Sealed Resources' <<<"$INFO" || { echo '::error::the app signature does not seal its resources.'; exit 1; }
-          if grep -q '<key>' <<<"$INFO"; then echo '::error::the app signature carries entitlements; none are expected.'; exit 1; fi
+          check_ents "$APP" 'the app signature'
           for arch in arm64 x86_64; do
             codesign --verify --strict --arch "$arch" "$APP" || { echo "::error::the $arch slice of the app does not verify."; exit 1; }
           done
           [[ "$("$APP/Contents/MacOS/RemoHop" version)" == "remohop $VERSION" ]] || { echo '::error::the signed app does not run.'; exit 1; }
-          echo '- RemoHop.app signature: Developer ID Application, hardened runtime, secure timestamp, no entitlements, resources sealed, both slices verify' >> "$GITHUB_STEP_SUMMARY"
+          echo "- RemoHop.app signature: Developer ID Application, hardened runtime, secure timestamp, entitlements: $ENTDESC, resources sealed, both slices verify" >> "$GITHUB_STEP_SUMMARY"
           if [[ -n "${SAPP:-}" ]]; then
-            codesign --force --sign "$SIGN_HASH" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp \
+            codesign --force --sign "$SIGN_HASH" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp ${ENT[@]+"${ENT[@]}"} \
               "$SAPP" > "$RUNNER_TEMP/codesign-sapp.log" 2>&1 \
               || { cut -c1-300 "$RUNNER_TEMP/codesign-sapp.log" | tail -n 10; echo '::error::codesign of RemoHop Quick Support.app failed.'; exit 1; }
             codesign --verify --deep --strict "$SAPP" || { echo '::error::RemoHop Quick Support.app does not verify.'; exit 1; }
@@ -392,7 +412,7 @@ jobs:
             grep -q '^Identifier=com.remohop.quicksupport$' <<<"$INFO" || { echo '::error::quick support is not signed as com.remohop.quicksupport.'; exit 1; }
             grep -q 'flags=.*runtime' <<<"$INFO" && grep -q '^Timestamp=' <<<"$INFO" && grep -q '^Authority=Developer ID Application' <<<"$INFO" \
               || { echo '::error::the quick support signature lacks the hardened runtime, timestamp or Developer ID.'; exit 1; }
-            if grep -q '<key>' <<<"$INFO"; then echo '::error::the quick support signature carries entitlements; none are expected.'; exit 1; fi
+            check_ents "$SAPP" 'the quick support signature'
             [[ "$("$SAPP/Contents/MacOS/RemoHop-QuickSupport" version)" == "remohop $VERSION" ]] || { echo '::error::the signed quick support app does not run.'; exit 1; }
             echo '- RemoHop Quick Support.app signature: the same checks: PASS' >> "$GITHUB_STEP_SUMMARY"
           fi
