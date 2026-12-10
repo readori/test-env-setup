@@ -330,7 +330,11 @@ jobs:
             echo '- Takeover from a running RemoHop.app, start at login moved to RemoHop Teams.app: PASS' >> "$GITHUB_STEP_SUMMARY"
             REPORTED=1
           else
-            grep -E 'level=(WARN|ERROR)' "$LOG" 2>/dev/null | grep -F 'from=teams' | sed -E 's#https?://[^ ]+#<url>#g' | tail -n 5 | cut -c1-240
+            echo '   desktop.log, RemoHop Teams lines:'
+            grep -F 'from=teams' "$LOG" 2>/dev/null | sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' | tail -n 10 | cut -c1-240 | sed 's/^/     /'
+            echo "   RemoHop Teams still running: $(kill -0 "$TEAMS_PID" 2>/dev/null && echo yes || echo no)"
+            echo '   end of its output (addresses and long tokens hidden):'
+            sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' "$W/teams.log" 2>/dev/null | tail -n 15 | cut -c1-240 | sed 's/^/     /'
           fi
           exit "$FAILED"
 
