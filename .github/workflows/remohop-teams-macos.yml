@@ -334,11 +334,16 @@ jobs:
             grep -F 'from=teams' "$LOG" 2>/dev/null | sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' | tail -n 10 | cut -c1-240 | sed 's/^/     /'
             echo "   RemoHop Teams still running: $(kill -0 "$TEAMS_PID" 2>/dev/null && echo yes || echo no)"
             echo "   RemoHop.app still running: $([[ -n "$PUB_PID" ]] && kill -0 "$PUB_PID" 2>/dev/null && echo yes || echo no)"
+            echo '   desktop.log, all lines from the request to quit on (addresses and long tokens hidden):'
+            awk '/asking it to quit/{f=1} f' "$LOG" 2>/dev/null | grep -vF 'from=teams' | sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' | tail -n 25 | cut -c1-240 | sed 's/^/     /'
             echo '   RemoHop.app output after the request to quit (addresses and long tokens hidden):'
             sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' "$W/pub.log" 2>/dev/null | tail -n 25 | cut -c1-240 | sed 's/^/     /'
             if [[ -n "$PUB_PID" ]] && kill -0 "$PUB_PID" 2>/dev/null; then
               echo '   RemoHop.app threads (sample, 3 s):'
-              sample "$PUB_PID" 3 -mayDie 2>/dev/null | grep -E '^ +[0-9]+ Thread_|^    [+!:| ]*[0-9]+ ' | grep -vE '0x[0-9a-f]{6,}.*\(in (libsystem|dyld)' | head -n 60 | cut -c1-200 | sed 's/^/     /'
+              sample "$PUB_PID" 3 -mayDie 2>/dev/null | awk '/com.apple.main-thread/{f=1} f&&/Thread_[0-9]+/&&!/main-thread/{exit} f' | sed -E 's/ +\[0x[0-9a-f]+[^]]*\]//; s/0x[0-9a-f]+//g' | head -n 70 | cut -c1-200 | sed 's/^/     /'
+              kill -TERM "$PUB_PID" 2>/dev/null
+              for _ in $(seq 1 20); do kill -0 "$PUB_PID" 2>/dev/null || break; sleep 0.5; done
+              echo "   RemoHop.app after SIGTERM, 10 s: $(kill -0 "$PUB_PID" 2>/dev/null && echo 'still running' || echo quit)"
             fi
             echo '   end of its output (addresses and long tokens hidden):'
             sed -E -e 's#https?://[^ ]+#<url>#g' -e 's/[A-Za-z0-9+/_-]{32,}=*/<hidden>/g' "$W/teams.log" 2>/dev/null | tail -n 15 | cut -c1-240 | sed 's/^/     /'
