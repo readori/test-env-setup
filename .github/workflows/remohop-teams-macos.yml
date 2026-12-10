@@ -1,0 +1,644 @@
+# RemoHop Teams (private, readori/remohop-teams) macOS app: RemoHop Teams.app, signed with Developer
+# ID, notarized and stapled, as RemoHop-Teams-macos.zip.
+#
+# Public CI repository -> source repository: env SOURCE_REPOSITORY.
+#
+#   app : check out the source at REF with its submodule upstream/ (the public RemoHop repository,
+#         which must be at a RemoHop release tag) -> scripts/build-macos-app.sh (cmd/remohop-teams-app
+#         for arm64 and amd64, CGO_ENABLED=0, stamped teams-VERSION, in a universal bundle laid out by
+#         upstream's packaging/quick/gen, executable RemoHop-Teams, identifier com.remohop.teams,
+#         NOTICE and THIRD_PARTY_LICENSES.txt in Contents/Resources) -> takeover check: the public
+#         RemoHop.app of that upstream release (downloaded from its public release) runs with start
+#         at login on; RemoHop Teams.app starts, the public app quits, and the LaunchAgent
+#         com.remohop.app then starts Contents/MacOS/RemoHop-Teams -> codesign the bundle (Developer
+#         ID, hardened runtime, secure timestamp, the entitlements RemoHop.app gets: upstream's
+#         packaging/quick/RemoHop.entitlements, audio-input only) -> notarize a ditto zip -> staple
+#         -> zip again with ditto (RemoHop-Teams-macos.zip) -> verify: strict deep signature, stapler
+#         validate, a quarantined copy unpacked from the zip passes spctl --assess --type execute
+#         (Notarized Developer ID) and its program says `remohop teams-VERSION`, the app's own smoke
+#         test (`app --smoke`) opens its native window, and LaunchServices starts the bundle (open -n).
+#
+# Delivery. This repository is public, and anyone signed in to GitHub can download its workflow
+# artifacts, while RemoHop Teams is a commercial product. So nothing is ever uploaded as an
+# artifact. By default nothing is uploaded at all: a run is a check. With upload=true (only through
+# workflow_dispatch, with ref equal to version), and only when every step above passed, the signed
+# RemoHop-Teams-macos.zip and SHA256SUMS-macos (its SHA-256 line) are attached, through the GitHub
+# REST API (gh release upload --clobber), to the EXISTING release of the source repository whose tag
+# is the version, replacing those two assets if they are there. The workflow never creates, edits or
+# deletes a release or a tag. TARGET_REPO_PAT must be allowed to write the source repository's
+# contents for that (fine-grained: Contents read and write).
+#
+# Secrets used: MACOS_DEVID_P12_BASE64 + MACOS_DEVID_P12_PASSWORD (the Developer ID Application
+# certificate with its key), ASC_KEY_ID + ASC_ISSUER_ID + ASC_PRIVATE_KEY (App Store Connect API key
+# for notarytool), ASC_TEAM_ID (the certificate must belong to this team), TARGET_REPO_PAT (source
+# checkout, release check and upload). The certificate lives in a keychain made for this run and
+# deleted at the end, whatever happens. The takeover check runs a program downloaded from RemoHop's
+# public release, so it runs before the keychain exists and while no secret is in reach.
+#
+# Triggers: workflow_dispatch, or a push to main that changes ci-requests/remohop-teams-macos.env.
+# Only people with push access to this repo can trigger; never pull_request. The request file is
+# plain KEY=VALUE text, parsed with strict patterns and never executed; a request run never uploads:
+#
+#   REF=<branch, tag or SHA>   # source repository ref
+#   VERSION=v1.2.3             # the version to stamp (teams-v1.2.3)
+#
+# Steps that collect results start with `set +e`: the runner's bash runs with -e, which would end a
+# step at the first failing check instead of reporting it.
+#
+# Safety rules (public repo, public logs, private source): no pull_request triggers; only
+# GitHub-owned actions, pinned to commit SHAs; secrets reach only the steps that need them, through
+# env, and are never echoed; the keychain password is made per run and masked; tool output that
+# could quote a secret or source is not printed, only chosen fields; the job summary holds only
+# pass/fail lines and SHA-256 sums.
+name: RemoHop Teams macOS app
+
+run-name: RemoHop Teams macOS app · ${{ github.event_name == 'push' && 'request (ci-requests/remohop-teams-macos.env)' || inputs.ref }}${{ inputs.upload && ' · upload' || '' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source repository branch, tag, or SHA (with upload: the release tag)'
+        required: true
+        default: 'main'
+        type: string
+      version:
+        description: 'Version to stamp, v1.2.3 (with upload: the tag of the existing release)'
+        required: true
+        type: string
+      upload:
+        description: 'Attach the signed RemoHop-Teams-macos.zip and SHA256SUMS-macos to the existing release of this version'
+        required: false
+        default: false
+        type: boolean
+  push:
+    branches: [main]
+    paths: ['ci-requests/remohop-teams-macos.env']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remohop-teams-macos-${{ inputs.ref || 'request' }}
+  cancel-in-progress: true
+
+env:
+  SOURCE_REPOSITORY: readori/remohop-teams
+  APP_ID: com.remohop.teams
+  APP_EXE: RemoHop-Teams
+  HOMEBREW_NO_AUTO_UPDATE: '1'
+
+jobs:
+  app:
+    name: Build, sign and notarize RemoHop Teams.app
+    runs-on: macos-latest
+    timeout-minutes: 75
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Validate request and credentials
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          MACOS_DEVID_P12_BASE64: ${{ secrets.MACOS_DEVID_P12_BASE64 }}
+          MACOS_DEVID_P12_PASSWORD: ${{ secrets.MACOS_DEVID_P12_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_UPLOAD: ${{ inputs.upload }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/remohop-teams-macos.env
+        run: |
+          set -euo pipefail
+          UPLOAD=0
+          if [[ "$EVENT_NAME" == 'push' ]]; then
+            # Download only the request file of this exact commit (public repo, no credentials).
+            REQ="$RUNNER_TEMP/remohop-teams-macos-request.env"
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$REQ" || { echo '::error::Could not read ci-requests/remohop-teams-macos.env at this commit.'; exit 64; }
+            # Plain text, read line by line; never sourced or executed.
+            SOURCE_REF="$(sed -n 's/^REF=//p' "$REQ" | head -n 1 | tr -d '\r')"
+            WANT_VERSION="$(sed -n 's/^VERSION=//p' "$REQ" | head -n 1 | tr -d '\r')"
+          elif [[ "$EVENT_NAME" == 'workflow_dispatch' ]]; then
+            SOURCE_REF="$INPUT_REF"
+            WANT_VERSION="$INPUT_VERSION"
+            [[ "$INPUT_UPLOAD" == 'true' ]] && UPLOAD=1
+          else
+            echo "::error::unexpected event $EVENT_NAME."; exit 64
+          fi
+          [[ -n "$SOURCE_REF" && "$SOURCE_REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#SOURCE_REF} -le 200 ]] || {
+            echo '::error::ref must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only, no leading dash).'
+            exit 64
+          }
+          [[ "$WANT_VERSION" =~ ^v[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}$ ]] || {
+            echo '::error::version must look like v1.2.3 (scripts/build-macos-app.sh stamps teams-v1.2.3).'
+            exit 64
+          }
+          # An upload goes into the release of the version's tag, so it is built from that tag.
+          if [[ "$UPLOAD" == 1 && "$SOURCE_REF" != "$WANT_VERSION" ]]; then
+            echo "::error::with upload, ref must be the release tag, the same as version ($WANT_VERSION)."
+            exit 64
+          fi
+          missing=()
+          for name in TARGET_REPO_PAT MACOS_DEVID_P12_BASE64 MACOS_DEVID_P12_PASSWORD ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY ASC_TEAM_ID; do
+            [[ -n "${!name:-}" ]] || missing+=("$name")
+          done
+          if [[ "${#missing[@]}" -gt 0 ]]; then
+            echo "::error::Missing secret(s) in this repository: ${missing[*]}. Signing needs MACOS_DEVID_P12_BASE64 (base64 of the Developer ID Application .p12) and MACOS_DEVID_P12_PASSWORD; notarization needs ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY (.p8) and ASC_TEAM_ID; the checkout and the upload need TARGET_REPO_PAT."
+            exit 78
+          fi
+          [[ "$ASC_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]] || { echo '::error::ASC_TEAM_ID is not a 10-character Apple team ID.'; exit 78; }
+          {
+            echo "SOURCE_REF=$SOURCE_REF"; echo "VERSION=$WANT_VERSION"; echo "UPLOAD=$UPLOAD"
+          } >> "$GITHUB_ENV"
+          echo "Source ref: $SOURCE_REF · version: $WANT_VERSION · upload: $([[ "$UPLOAD" == 1 ]] && echo yes || echo no)"
+          echo '### RemoHop Teams macOS app' >> "$GITHUB_STEP_SUMMARY"
+
+      # Before 20 minutes of building and notarizing: the release to attach to must exist.
+      - name: Check that the release exists
+        if: env.UPLOAD == '1'
+        env:
+          GH_TOKEN: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          TAG="$(gh release view "$VERSION" -R "$SOURCE_REPOSITORY" --json tagName -q .tagName 2> "$RUNNER_TEMP/release-view.err")" || {
+            grep -Eio 'HTTP [0-9]{3}[^"]{0,60}|release not found|could not resolve[^"]{0,60}|bad credentials' "$RUNNER_TEMP/release-view.err" | head -n 2 | cut -c1-120
+            echo "::error::No release $VERSION in $SOURCE_REPOSITORY that TARGET_REPO_PAT can see. Make the release of that tag first (docs/USAGE.md, \"Releases\"); this workflow never creates one."
+            exit 1
+          }
+          [[ "$TAG" == "$VERSION" ]] || { echo "::error::the release found has tag '$TAG', not $VERSION."; exit 1; }
+          echo "release $VERSION exists"
+
+      # upstream/ is the public RemoHop repository; the checkout fetches it without a credential of its own.
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      - name: Set up Go (version from go.mod)
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: source/go.mod
+          cache: false
+
+      # A release is built on a RemoHop release (scripts/build-macos-app.sh asks `git describe
+      # --tags --exact-match` in upstream/). The submodule checkout is a depth-1 clone without tags:
+      # find the tag with ls-remote and fetch just that one.
+      - name: upstream release tag
+        working-directory: source/upstream
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          tag="$(git ls-remote --tags origin 'refs/tags/v*' | awk -v h="$sha" '$1==h && t=="" {t=$2; sub(/^refs\/tags\//,"",t); sub(/\^\{\}$/,"",t)} END {print t}')"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::upstream/ ($(git rev-parse --short HEAD)) is not at a RemoHop release tag; the macOS app is built on a RemoHop release."; exit 1; }
+          git fetch -q --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          [[ "$(git describe --tags --exact-match)" == "$tag" ]] || { echo '::error::the tag could not be fetched.'; exit 1; }
+          echo "UPSTREAM_TAG=$tag" >> "$GITHUB_ENV"
+          echo "upstream = $tag"
+          go version
+
+      - name: Build RemoHop Teams.app (unsigned, universal)
+        working-directory: source
+        run: |
+          set -euo pipefail
+          [[ -x scripts/build-macos-app.sh ]] || { echo '::error::scripts/build-macos-app.sh is not on this ref.'; exit 66; }
+          OUT="$RUNNER_TEMP/teams-mac"; rm -rf "$OUT"
+          # Build output can name source files; only the end of it is shown, and only on failure.
+          VERSION="$VERSION" scripts/build-macos-app.sh "$OUT" > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { tail -n 15 "$RUNNER_TEMP/build.log" | cut -c1-300; echo '::error::scripts/build-macos-app.sh failed.'; exit 65; }
+          tail -n 1 "$RUNNER_TEMP/build.log" | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" | cut -c1-200
+          APP="$OUT/RemoHop Teams.app"
+          BIN="$APP/Contents/MacOS/$APP_EXE"
+          [[ -x "$BIN" ]] || { echo "::error::RemoHop Teams.app has no Contents/MacOS/$APP_EXE."; exit 65; }
+          ARCHS="$(lipo -archs "$BIN")"
+          [[ "$ARCHS" == *arm64* && "$ARCHS" == *x86_64* ]] || { echo "::error::RemoHop Teams.app is not universal: $ARCHS"; exit 65; }
+          PL="$APP/Contents/Info.plist"
+          BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$PL")"
+          BEXE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PL")"
+          BNAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$PL")"
+          BVER="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$PL")"
+          [[ "$BID" == "$APP_ID" && "$BEXE" == "$APP_EXE" && "$BNAME" == 'RemoHop Teams' ]] || { echo "::error::unexpected bundle: identifier '$BID', executable '$BEXE', name '$BNAME' (privacy permissions are tied to $APP_ID)."; exit 65; }
+          [[ "$BVER" == "${VERSION#v}" ]] || { echo "::error::the bundle version is '$BVER', not ${VERSION#v}."; exit 65; }
+          for f in NOTICE THIRD_PARTY_LICENSES.txt RemoHop.icns; do
+            [[ -s "$APP/Contents/Resources/$f" ]] || { echo "::error::RemoHop Teams.app lacks Contents/Resources/$f."; exit 65; }
+          done
+          GOT="$("$BIN" version)"
+          [[ "$GOT" == "remohop teams-$VERSION" ]] || { echo "::error::RemoHop Teams.app reports '$GOT', expected 'remohop teams-$VERSION'."; exit 65; }
+          LIBS="$(otool -L "$BIN" | awk '$0 !~ /:$/ && $1 !~ /^\/(usr\/lib|System)\// {print $1}' | sort -u | tr '\n' ' ')"
+          [[ -z "$LIBS" ]] || { echo "::error::RemoHop Teams.app links non-system libraries: $LIBS"; exit 65; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "built RemoHop Teams.app $BID $BVER ($ARCHS), $(du -sh "$APP" | cut -f1), $GOT"
+          echo "- Build (universal, system libraries only, licenses inside, \`version\` = \`remohop teams-$VERSION\`): PASS" >> "$GITHUB_STEP_SUMMARY"
+
+      # The takeover on a Mac, with the real programs: the public RemoHop.app of the same RemoHop
+      # release runs, idle, with start at login on; RemoHop Teams.app starts; the public app must quit
+      # and the LaunchAgent com.remohop.app must then start RemoHop Teams.app's program. Both use a
+      # throw-away configuration, and no update check leaves the machine. The public app is
+      # downloaded, so this runs before any secret is in reach, and every process it starts is ended.
+      - name: Takeover from a running RemoHop.app (start at login moves to RemoHop Teams.app)
+        run: |
+          set +e -uo pipefail
+          FAILED=0
+          ok()   { printf '   ok    %s\n' "$*"; }
+          fail() { printf '   FAIL  %s\n' "$*"; FAILED=1; }
+          W="$RUNNER_TEMP/takeover"; rm -rf "$W"; mkdir -p "$W/cfg" "$W/pub"
+          AGENT="$HOME/Library/LaunchAgents/com.remohop.app.plist"
+          PUB_PID=; TEAMS_PID=; REPORTED=
+          # shellcheck disable=SC2317 # run by the EXIT trap
+          cleanup() {
+            [[ -n "$REPORTED" ]] || echo '- Takeover from a running RemoHop.app: **FAIL**' >> "$GITHUB_STEP_SUMMARY"
+            [[ -z "$TEAMS_PID" ]] || kill "$TEAMS_PID" 2>/dev/null
+            [[ -z "$PUB_PID" ]] || kill "$PUB_PID" 2>/dev/null
+            sleep 1
+            pkill -f "$W/pub/RemoHop.app/Contents/MacOS/RemoHop" 2>/dev/null
+            pkill -f "$APP/Contents/MacOS/$APP_EXE" 2>/dev/null
+            rm -f "$AGENT"; rm -rf "$W"
+          }
+          trap cleanup EXIT
+          [[ ! -e "$AGENT" ]] || { echo '::error::a LaunchAgent com.remohop.app is already on this runner.'; exit 1; }
+          export REMOHOP_CONFIG_DIR="$W/cfg" REMOHOP_UPDATE_URL='http://127.0.0.1:9/'
+
+          # The public app of the RemoHop release that upstream/ is at, as released (Developer ID, notarized).
+          URL="https://github.com/readori/RemoHop/releases/download/$UPSTREAM_TAG/RemoHop-macos.zip"
+          curl -fsSL --retry 3 --max-time 300 "$URL" -o "$W/RemoHop-macos.zip" || { echo "::error::could not download RemoHop-macos.zip of RemoHop $UPSTREAM_TAG."; exit 1; }
+          /usr/bin/ditto -x -k "$W/RemoHop-macos.zip" "$W/pub"
+          PUB="$W/pub/RemoHop.app"
+          if codesign --verify --deep --strict "$PUB" 2>/dev/null && spctl --assess --type execute "$PUB" 2>/dev/null; then ok "RemoHop.app $UPSTREAM_TAG: signed and notarized"; else echo '::error::the downloaded RemoHop.app does not verify; it is not run.'; exit 1; fi
+
+          # api: POST a page API call of the app whose address is in desktop.url (never printed).
+          api() {
+            local url csrf
+            url="$(cat "$W/cfg/desktop.url" 2>/dev/null)"
+            [[ "$url" =~ ^http://127\.0\.0\.1:[0-9]+/$ ]] || return 1
+            csrf="$(curl -s --max-time 8 -X POST -H 'Content-Type: application/json' -d '{}' "${url}api/hello" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("csrf",""))' 2>/dev/null)"
+            [[ -n "$csrf" ]] || return 1
+            if [[ "$1" == hello ]]; then
+              curl -s --max-time 8 -X POST -H 'Content-Type: application/json' -d '{}' "${url}api/hello"
+            else
+              curl -sf --max-time 8 -X POST -H 'Content-Type: application/json' -H "X-RemoHop-CSRF: $csrf" -d "$2" "${url}api/$1" > /dev/null
+            fi
+          }
+          version_of() { api hello | python3 -c 'import json,sys; print(json.load(sys.stdin)["state"]["version"])' 2>/dev/null; }
+          # agent_runs PATH: the LaunchAgent starts PATH with app --hidden.
+          agent_runs() {
+            python3 - "$AGENT" "$1" <<'PY' 2>/dev/null
+          import plistlib, sys
+          d = plistlib.load(open(sys.argv[1], "rb"))
+          sys.exit(0 if d.get("Label") == "com.remohop.app" and d.get("ProgramArguments") == [sys.argv[2], "app", "--hidden"] else 1)
+          PY
+          }
+
+          "$PUB/Contents/MacOS/RemoHop" app --hidden > "$W/pub.log" 2>&1 < /dev/null &
+          PUB_PID=$!
+          PV=
+          for _ in $(seq 1 150); do PV="$(version_of)"; [[ -n "$PV" ]] && break; sleep 0.2; done
+          if [[ -n "$PV" && "$PV" != teams-* && "$PV" =~ ^[A-Za-z0-9._+-]{1,40}$ ]]; then ok "RemoHop.app runs (app --hidden), version $PV"; else fail 'RemoHop.app did not come up'; exit 1; fi
+          api autostart '{"on":true}' || fail 'could not turn start at login on in RemoHop.app'
+          if agent_runs "$PUB/Contents/MacOS/RemoHop"; then ok 'start at login starts RemoHop.app (LaunchAgent com.remohop.app)'; else fail 'the LaunchAgent does not start RemoHop.app'; exit 1; fi
+
+          "$APP/Contents/MacOS/$APP_EXE" app --hidden > "$W/teams.log" 2>&1 < /dev/null &
+          TEAMS_PID=$!
+          for _ in $(seq 1 200); do kill -0 "$PUB_PID" 2>/dev/null || break; sleep 0.2; done
+          if ! kill -0 "$PUB_PID" 2>/dev/null; then ok 'RemoHop.app quit when RemoHop Teams.app started'; PUB_PID=; else fail 'RemoHop.app is still running'; fi
+          for _ in $(seq 1 150); do [[ "$(version_of)" == "teams-$VERSION" ]] && break; sleep 0.2; done
+          if [[ "$(version_of)" == "teams-$VERSION" ]] && kill -0 "$TEAMS_PID" 2>/dev/null; then ok "RemoHop Teams.app runs in its place (teams-$VERSION)"; else fail 'RemoHop Teams.app did not come up'; fi
+          # It turns start at login on for itself within two minutes (takeover.ownAutostart).
+          for _ in $(seq 1 300); do agent_runs "$APP/Contents/MacOS/$APP_EXE" && break; sleep 0.5; done
+          if agent_runs "$APP/Contents/MacOS/$APP_EXE"; then ok 'the LaunchAgent com.remohop.app now starts Contents/MacOS/RemoHop-Teams app --hidden in RemoHop Teams.app'; else fail 'start at login was not moved to RemoHop Teams.app'; fi
+          LOG="$W/cfg/desktop.log"
+          for line in 'RemoHop quit; RemoHop Teams starts' 'start at login now starts RemoHop Teams in place of RemoHop'; do
+            if grep -qF "$line" "$LOG" 2>/dev/null; then ok "desktop.log: $line"; else fail "desktop.log lacks: $line"; fi
+          done
+          if [[ "$FAILED" -eq 0 ]]; then
+            echo '- Takeover from a running RemoHop.app, start at login moved to RemoHop Teams.app: PASS' >> "$GITHUB_STEP_SUMMARY"
+            REPORTED=1
+          else
+            grep -E 'level=(WARN|ERROR)' "$LOG" 2>/dev/null | grep -F 'from=teams' | sed -E 's#https?://[^ ]+#<url>#g' | tail -n 5 | cut -c1-240
+          fi
+          exit "$FAILED"
+
+      - name: Create the signing keychain and import the certificate
+        env:
+          MACOS_DEVID_P12_BASE64: ${{ secrets.MACOS_DEVID_P12_BASE64 }}
+          MACOS_DEVID_P12_PASSWORD: ${{ secrets.MACOS_DEVID_P12_PASSWORD }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_NAME="remohop-teams-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          KEYCHAIN_PATH="$HOME/Library/Keychains/$KEYCHAIN_NAME"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          # The search list as it is now, to put back at the end.
+          ORIGINAL_KEYCHAINS="$(security list-keychains -d user | sed -e 's/^ *"//' -e 's/"$//' | tr '\n' ':')"
+          {
+            echo "KEYCHAIN_NAME=$KEYCHAIN_NAME"; echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+            echo "ORIGINAL_KEYCHAINS=$ORIGINAL_KEYCHAINS"
+          } >> "$GITHUB_ENV"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN_NAME"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          # Searched first, the existing ones kept (codesign builds the certificate chain from them).
+          OLD=(); while IFS= read -r k; do [[ -n "$k" ]] && OLD+=("$k"); done < <(tr ':' '\n' <<<"$ORIGINAL_KEYCHAINS")
+          security list-keychains -d user -s "$KEYCHAIN_PATH" ${OLD[@]+"${OLD[@]}"}
+
+          P12="$RUNNER_TEMP/remohop-teams-devid.p12"
+          trap 'rm -f "$P12"' EXIT
+          ( umask 077; python3 -c '
+          import base64, os, sys
+          raw = "".join(os.environ["MACOS_DEVID_P12_BASE64"].split())
+          try:
+              data = base64.b64decode(raw, validate=True)
+          except Exception:
+              sys.exit("MACOS_DEVID_P12_BASE64 is not base64")
+          if len(data) < 500:
+              sys.exit("MACOS_DEVID_P12_BASE64 is too short to be a .p12")
+          open(sys.argv[1], "wb").write(data)
+          ' "$P12" ) || { echo '::error::MACOS_DEVID_P12_BASE64 could not be decoded (it must be the base64 of the .p12 file).'; exit 78; }
+          security import "$P12" -k "$KEYCHAIN_PATH" -f pkcs12 -P "$MACOS_DEVID_P12_PASSWORD" -T /usr/bin/codesign > /dev/null 2>&1 \
+            || { echo '::error::The .p12 could not be imported: wrong MACOS_DEVID_P12_PASSWORD, or the file is not a PKCS#12 with a certificate and its private key.'; exit 78; }
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" > /dev/null 2>&1
+
+          # Exactly one usable Developer ID Application identity, of the expected team.
+          IDS="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep 'Developer ID Application' || true)"
+          N="$(grep -c . <<<"$IDS" || true)"
+          if [[ "$N" -ne 1 ]]; then
+            echo "::error::The keychain holds $N valid 'Developer ID Application' signing identities, expected 1. The .p12 must contain the Developer ID Application certificate together with its private key."
+            exit 78
+          fi
+          SIGN_HASH="$(awk '{print $2}' <<<"$IDS")"
+          SIGN_NAME="$(sed -E 's/^[^"]*"([^"]*)".*/\1/' <<<"$IDS")"
+          [[ "$SIGN_HASH" =~ ^[0-9A-F]{40}$ ]] || { echo '::error::could not read the identity from the keychain.'; exit 78; }
+          [[ "$SIGN_NAME" == *"($ASC_TEAM_ID)" ]] || { echo '::error::The Developer ID certificate belongs to a different team than ASC_TEAM_ID.'; exit 78; }
+          echo "SIGN_HASH=$SIGN_HASH" >> "$GITHUB_ENV"
+          # The name (a legal name and the team ID) is public in every signature made with it.
+          echo "signing identity: $SIGN_NAME"
+
+      # Signed as a whole (main program + sealed Info.plist and resources), with what RemoHop.app gets
+      # in the RemoHop macOS release workflow (sodesk-macos-release.yml): hardened runtime, secure
+      # timestamp, and the entitlements file of the RemoHop release that upstream/ is at
+      # (packaging/quick/RemoHop.entitlements), which must hold exactly
+      # com.apple.security.device.audio-input = true: the hardened runtime needs it before macOS lets
+      # the app ask for the microphone (Talk). Nothing else: the program generates no code at run
+      # time (purego calls system frameworks through fixed trampolines), loads only Apple's libraries,
+      # and Screen Recording and Accessibility are permissions the user grants (TCC), not
+      # entitlements. The identifier comes from Info.plist (com.remohop.teams); TCC remembers it with
+      # the team, so it must not change between releases.
+      - name: Sign RemoHop Teams.app (Developer ID, hardened runtime, timestamp)
+        run: |
+          set -euo pipefail
+          ENTF="$GITHUB_WORKSPACE/source/upstream/packaging/quick/RemoHop.entitlements"
+          [[ -f "$ENTF" ]] || { echo '::error::upstream/packaging/quick/RemoHop.entitlements is missing; RemoHop Teams.app gets the entitlements RemoHop.app gets.'; exit 1; }
+          WANT='<key>com.apple.security.device.audio-input</key><true/>'
+          # Exactly the expected entitlements (the XML form; codesign's default text form has no <key>).
+          x="$(plutil -convert xml1 -o - "$ENTF" | tr -d '\n\t ')"
+          [[ "$(grep -o '<key>[^<]*</key><[a-z]*/>' <<<"$x" | tr -d '\n')" == "$WANT" && "$(grep -o '<key>' <<<"$x" | wc -l | tr -d ' ')" == 1 ]] \
+            || { echo '::error::upstream RemoHop.entitlements no longer holds exactly audio-input; review the change and update this workflow.'; exit 1; }
+          codesign --force --sign "$SIGN_HASH" --keychain "$KEYCHAIN_PATH" --options runtime --timestamp --entitlements "$ENTF" \
+            "$APP" > "$RUNNER_TEMP/codesign-app.log" 2>&1 \
+            || { cut -c1-300 "$RUNNER_TEMP/codesign-app.log" | tail -n 10; echo '::error::codesign of RemoHop Teams.app failed.'; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$APP" 2>&1 | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" | cut -c1-200
+          INFO="$(codesign -dvvv --entitlements - "$APP" 2>&1)"
+          grep -E '^(Identifier|Format|CodeDirectory|Authority|TeamIdentifier|Timestamp|Runtime Version|Sealed Resources)' <<<"$INFO" | cut -c1-200
+          grep -q "^Identifier=$APP_ID\$" <<<"$INFO" || { echo "::error::the app is not signed as $APP_ID."; exit 1; }
+          grep -q 'flags=.*runtime' <<<"$INFO" || { echo '::error::the app signature does not have the hardened runtime flag.'; exit 1; }
+          grep -q '^Timestamp=' <<<"$INFO" || { echo '::error::the app signature has no secure timestamp.'; exit 1; }
+          grep -q '^Authority=Developer ID Application' <<<"$INFO" || { echo '::error::the app is not signed by a Developer ID Application certificate.'; exit 1; }
+          grep -q '^Sealed Resources' <<<"$INFO" || { echo '::error::the app signature does not seal its resources.'; exit 1; }
+          x="$(codesign -d --entitlements - --xml "$APP" 2>/dev/null | tr -d '\n\t' || true)"
+          got="$(grep -o '<key>[^<]*</key><[a-z]*/>' <<<"$x" | tr -d '\n' || true)"
+          [[ "$got" == "$WANT" && "$(grep -o '<key>' <<<"$x" | wc -l | tr -d ' ')" == 1 ]] \
+            || { echo "::error::the app signature carries entitlements '$got'; expected audio-input only."; exit 1; }
+          for arch in arm64 x86_64; do
+            codesign --verify --strict --arch "$arch" "$APP" || { echo "::error::the $arch slice of the app does not verify."; exit 1; }
+          done
+          [[ "$("$APP/Contents/MacOS/$APP_EXE" version)" == "remohop teams-$VERSION" ]] || { echo '::error::the signed app does not run.'; exit 1; }
+          echo '- Signature (Developer ID Application, hardened runtime, secure timestamp, audio-input only, resources sealed, both slices): PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Notarize
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          set +e -uo pipefail
+          ASC_DIR="$RUNNER_TEMP/remohop-teams-asc"; rm -rf "$ASC_DIR"; ( umask 077; mkdir -p "$ASC_DIR" )
+          trap 'rm -rf "$ASC_DIR"' EXIT
+          P8="$ASC_DIR/AuthKey.p8"
+          ( umask 077; python3 -c '
+          import base64, os, sys
+          raw = os.environ["ASC_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          key = raw if "PRIVATE KEY" in raw else base64.b64decode("".join(raw.split())).decode("utf-8").strip()
+          if "BEGIN PRIVATE KEY" not in key:
+              sys.exit("ASC_PRIVATE_KEY is not a .p8 key")
+          open(sys.argv[1], "w").write(key + "\n")
+          ' "$P8" ) || { echo '::error::ASC_PRIVATE_KEY is not a .p8 private key.'; exit 78; }
+
+          # The app is submitted as a ditto zip of the signed bundle (what Apple's tools expect); the
+          # ticket is stapled to the bundle in the next step.
+          AZ="$RUNNER_TEMP/RemoHop-Teams-notarize.zip"; rm -f "$AZ"
+          /usr/bin/ditto -c -k --keepParent "$APP" "$AZ" || { echo '::error::ditto failed.'; exit 1; }
+          RESULT="$RUNNER_TEMP/notary-result.json"
+          xcrun notarytool submit "$AZ" --key "$P8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" \
+            --wait --timeout 30m --output-format json > "$RESULT" 2> "$RUNNER_TEMP/notary.err"
+          st=$?
+          rm -f "$AZ"
+          read -r SUB_ID STATUS < <(python3 -c '
+          import json, re, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              d = {}
+          i, s = str(d.get("id", "")), str(d.get("status", ""))
+          print(i if re.fullmatch(r"[0-9a-fA-F-]{36}", i) else "-", s if re.fullmatch(r"[A-Za-z ]{1,40}", s) else "unknown")
+          ' "$RESULT")
+          echo "notarytool: exit $st, submission ${SUB_ID}, status ${STATUS}"
+          if [[ "$st" -ne 0 || "$STATUS" != 'Accepted' ]]; then
+            # Why: the service's own findings (paths and messages about our file, no credentials).
+            if [[ "$SUB_ID" != '-' ]]; then
+              xcrun notarytool log "$SUB_ID" --key "$P8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" "$RUNNER_TEMP/notary-log.json" > /dev/null 2>&1
+              python3 -c '
+          import json, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              sys.exit(0)
+          print("  log status:", str(d.get("status"))[:40], "-", str(d.get("statusSummary"))[:200])
+          for it in (d.get("issues") or [])[:20]:
+              print("  issue: %s %s (%s): %s" % (str(it.get("severity"))[:20], str(it.get("path"))[:120], str(it.get("architecture"))[:10], str(it.get("message"))[:300]))
+          ' "$RUNNER_TEMP/notary-log.json"
+            else
+              # No submission: authentication or agreement problems are reported here.
+              grep -Ei 'error|unauthor|401|403|agreement|invalid|expired|not found' "$RUNNER_TEMP/notary.err" | sed -E 's/[A-Za-z0-9+\/=_-]{40,}/<redacted>/g' | cut -c1-300 | tail -n 8
+            fi
+            echo "::error::Notarization did not succeed. Common causes: the API key lacks access (it needs the Developer role or higher), a pending agreement in the Apple Developer account, or the code was not signed with a Developer ID certificate, hardened runtime and a secure timestamp."
+            echo '- Notarization: **FAIL**' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo '- Notarization: PASS (Accepted)' >> "$GITHUB_STEP_SUMMARY"
+
+      # A bundle can carry its ticket, so Gatekeeper's first-run check passes offline. The zip that is
+      # released is made after stapling, with ditto, so the ticket is inside it. Then the checks a
+      # user's Mac makes: on a copy unpacked from that zip and marked as downloaded.
+      - name: Staple and verify (Gatekeeper on a quarantined copy)
+        run: |
+          set +e -uo pipefail
+          FAILED=0
+          ok()   { printf '   ok    %s\n' "$*"; }
+          fail() { printf '   FAIL  %s\n' "$*"; FAILED=1; }
+          info() { printf '   info  %s\n' "$*"; }
+          STAPLED=
+          for _ in 1 2 3 4 5 6; do
+            if xcrun stapler staple "$APP" > "$RUNNER_TEMP/staple.txt" 2>&1; then STAPLED=1; break; fi
+            sleep 10
+          done
+          if [[ -n "$STAPLED" ]]; then ok 'stapler staple RemoHop Teams.app'; else fail 'stapler staple RemoHop Teams.app'; tail -n 3 "$RUNNER_TEMP/staple.txt" | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" | cut -c1-200; fi
+          if xcrun stapler validate "$APP" > /dev/null 2>&1; then ok 'stapler validate: the ticket is in the bundle'; else fail 'stapler validate'; fi
+          if codesign --verify --deep --strict "$APP" > /dev/null 2>&1; then ok 'codesign --verify --deep --strict after stapling'; else fail 'codesign --verify --deep --strict after stapling'; fi
+          R="$RUNNER_TEMP/teams-release"; rm -rf "$R"; mkdir -p "$R"
+          AZIP="$R/RemoHop-Teams-macos.zip"
+          /usr/bin/ditto -c -k --keepParent "$APP" "$AZIP" || fail 'ditto -c -k --keepParent'
+          echo "AZIP=$AZIP" >> "$GITHUB_ENV"
+
+          # As downloaded: unpacked from the released zip, with the quarantine mark a browser sets.
+          Q="$RUNNER_TEMP/app-quarantined"; rm -rf "$Q"; mkdir -p "$Q"
+          /usr/bin/ditto -x -k "$AZIP" "$Q"
+          COPY="$Q/RemoHop Teams.app"
+          find "$COPY" -exec xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" {} \; 2>/dev/null
+          if cmp -s "$COPY/Contents/MacOS/$APP_EXE" "$APP/Contents/MacOS/$APP_EXE" && codesign --verify --deep --strict "$COPY" 2>/dev/null; then ok 'the app in RemoHop-Teams-macos.zip is the signed one and verifies after unpacking'; else fail 'the app in RemoHop-Teams-macos.zip differs or does not verify'; fi
+          if xcrun stapler validate "$COPY" > /dev/null 2>&1; then ok 'the unpacked app carries the stapled ticket'; else fail 'the unpacked app has no stapled ticket'; fi
+          ASSESS="$(spctl --assess --type execute -vv "$COPY" 2>&1)"; code=$?
+          SRC="$(sed -n 's/^source=//p' <<<"$ASSESS" | head -n 1)"
+          if [[ "$code" -eq 0 && "$SRC" == *Notarized* ]]; then ok "spctl --assess --type execute (quarantined copy): accepted, source=$SRC"
+          else fail "spctl --assess --type execute: exit $code, $(head -n 1 <<<"$ASSESS" | sed -e "s#$Q/##" | cut -c1-160) ${SRC:+source=$SRC}"; fi
+          GOT="$("$COPY/Contents/MacOS/$APP_EXE" version 2>&1)"; code=$?
+          if [[ "$code" -eq 0 && "$GOT" == "remohop teams-$VERSION" ]]; then ok "the quarantined app's program runs: $GOT"; else fail "the quarantined app's program does not run: exit $code"; head -n 2 <<<"$GOT" | cut -c1-200; fi
+          # Under Rosetta, where the runner has it, the Intel slice runs too.
+          if GOT="$(arch -x86_64 "$APP/Contents/MacOS/$APP_EXE" version 2>/dev/null)" && [[ "$GOT" == "remohop teams-$VERSION" ]]; then ok 'the x86_64 slice runs (Rosetta)'; else info 'the x86_64 slice was not run (no Rosetta on this runner)'; fi
+          rm -rf "$Q"
+          SHA_APPZIP="$(shasum -a 256 "$AZIP" | cut -d' ' -f1)"
+          echo "   sha256 RemoHop-Teams-macos.zip  $SHA_APPZIP"
+          {
+            if [[ "$FAILED" -eq 0 ]]; then echo '- Staple and Gatekeeper (stapled, deep strict signature, quarantined copy from the zip accepted as Notarized Developer ID, its program runs): PASS'; else echo '- Staple and Gatekeeper: **FAIL**'; fi
+            echo "- SHA-256 \`RemoHop-Teams-macos.zip\`: \`$SHA_APPZIP\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$FAILED"
+
+      # The signed, hardened app opens its native window: its own smoke test (`app --smoke`, a
+      # throw-away configuration, a rendezvous server on loopback) walks its screens and writes
+      # smoke.json. Only counts and fixed fields of it are printed (its errors could quote the test
+      # host's one-time password). Then LaunchServices starts the bundle the way a double-click does
+      # (no arguments; no quarantine on this copy, as the first-run confirmation would wait for a click).
+      - name: Run the signed app (smoke test in its window, start by LaunchServices)
+        run: |
+          set +e -uo pipefail
+          FAILED=0
+          ok()   { printf '   ok    %s\n' "$*"; }
+          fail() { printf '   FAIL  %s\n' "$*"; FAILED=1; }
+          warn() { printf '   warn  %s\n' "$*"; }
+          W="$RUNNER_TEMP/teams-smoke"; rm -rf "$W"; mkdir -p "$W/out" "$W/cfg"
+          BIN="$APP/Contents/MacOS/$APP_EXE"
+          REMOHOP_CONFIG_DIR="$W/cfg" REMOHOP_UPDATE_URL='http://127.0.0.1:9/' "$BIN" app --smoke "$W/out" > "$W/app.log" 2>&1 < /dev/null &
+          pid=$!
+          last=""
+          # The app names each screen in out/step and waits for out/step.done.
+          for _ in $(seq 1 1000); do
+            kill -0 "$pid" 2>/dev/null || break
+            step="$(cat "$W/out/step" 2>/dev/null)"
+            if [[ -n "$step" && "$step" != "$last" && "$step" =~ ^[a-z0-9-]+$ ]]; then
+              touch "$W/out/step.done"
+              last="$step"
+            fi
+            sleep 0.3
+          done
+          kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null
+          RES="$(python3 - "$W/out/smoke.json" <<'PY'
+          import json, re, sys
+          try:
+              d = json.load(open(sys.argv[1]))
+          except Exception:
+              print("missing"); sys.exit(0)
+          steps = [s for s in d.get("steps") or [] if re.fullmatch(r"[a-z0-9-]{1,32}", str(s))]
+          ui = d.get("ui") or {}
+          engine = str(ui.get("engine", ""))
+          print("%s %d %d %s %s" % ("ok" if "wizard" in steps else "nopage", len(steps), len(d.get("errors") or []),
+                                    "native" if ui.get("native") is True else "browser", engine if re.fullmatch(r"[A-Za-z0-9 .-]{1,40}", engine) else "-"))
+          PY
+          )"
+          read -r verdict nsteps nerrors kind engine <<<"$RES"
+          if [[ "$verdict" == ok && "$kind" == native ]]; then ok "app --smoke: the window's page connected in a native window ($engine), $nsteps screens"
+          else fail "app --smoke: ${RES:-no result} (the native window did not come up under the hardened runtime?)"; fi
+          if [[ "${nerrors:-0}" != 0 ]]; then warn "app --smoke reported $nerrors error(s) after the window opened (not printed: they can quote the test host's password)"; fi
+
+          open -n "$APP" > "$W/open.txt" 2>&1; code=$?
+          PIDS=
+          for _ in $(seq 1 50); do
+            PIDS="$(pgrep -f "$BIN" | tr '\n' ' ')"
+            [[ -n "$PIDS" ]] && break
+            sleep 0.2
+          done
+          if [[ "$code" -eq 0 && -n "$PIDS" ]]; then
+            sleep 3
+            if pgrep -f "$BIN" > /dev/null; then ok 'open -n RemoHop Teams.app: LaunchServices started the app and it keeps running'; else fail 'open -n RemoHop Teams.app: the app exited at once'; fi
+          else
+            fail "open -n RemoHop Teams.app: exit $code, no process"; sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" "$W/open.txt" | cut -c1-200 | tail -n 3
+          fi
+          pkill -f "$BIN" 2>/dev/null
+          rm -rf "$W"
+          if [[ "$FAILED" -eq 0 ]]; then echo '- Signed app: smoke test in its native window, start by LaunchServices: PASS' >> "$GITHUB_STEP_SUMMARY"; else echo '- Signed app: smoke test or start by LaunchServices **FAIL**' >> "$GITHUB_STEP_SUMMARY"; fi
+          exit "$FAILED"
+
+      # Delivery (see the header): only when asked through workflow_dispatch, and only reached when
+      # every check above passed. Into the existing, private release; never as a public artifact.
+      - name: Attach RemoHop-Teams-macos.zip to the release
+        if: env.UPLOAD == '1'
+        env:
+          GH_TOKEN: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          H="$RUNNER_TEMP/teams-upload"; rm -rf "$H"; mkdir -p "$H"
+          cp "$AZIP" "$H/RemoHop-Teams-macos.zip"
+          ( cd "$H" && shasum -a 256 RemoHop-Teams-macos.zip > SHA256SUMS-macos && cat SHA256SUMS-macos )
+          # Only these two assets are added (or replaced, --clobber); the release itself is not changed.
+          gh release upload "$VERSION" "$H/RemoHop-Teams-macos.zip" "$H/SHA256SUMS-macos" -R "$SOURCE_REPOSITORY" --clobber > "$RUNNER_TEMP/upload.log" 2>&1 || {
+            grep -Eio 'HTTP [0-9]{3}[^"]{0,60}|release not found|resource not accessible[^"]{0,40}|bad credentials' "$RUNNER_TEMP/upload.log" | head -n 3 | cut -c1-120
+            echo "::error::Could not attach the zip to release $VERSION of $SOURCE_REPOSITORY. TARGET_REPO_PAT needs write access to its contents (fine-grained token: Contents read and write)."
+            echo '- Upload to the release: **FAIL**' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          }
+          SIZE="$(gh release view "$VERSION" -R "$SOURCE_REPOSITORY" --json assets -q '.assets[] | select(.name == "RemoHop-Teams-macos.zip") | .size' 2>/dev/null || true)"
+          if [[ -z "$SIZE" ]]; then
+            echo '::warning::could not read the asset back from the release; check it there.'
+          elif [[ "$SIZE" != "$(stat -f %z "$H/RemoHop-Teams-macos.zip")" ]]; then
+            echo '::error::the release asset does not have the size of the signed zip.'; exit 1
+          fi
+          rm -rf "$H"
+          echo "attached RemoHop-Teams-macos.zip and SHA256SUMS-macos to release $VERSION"
+          echo '- Upload to the release (RemoHop-Teams-macos.zip, SHA256SUMS-macos): PASS' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Nothing uploaded
+        if: env.UPLOAD != '1'
+        run: |
+          echo '- Upload: not requested (nothing uploaded)' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the signing keychain and key files
+        if: always()
+        run: |
+          set +e
+          if [[ -n "${ORIGINAL_KEYCHAINS:-}" ]]; then
+            OLD=(); while IFS= read -r k; do [[ -n "$k" ]] && OLD+=("$k"); done < <(tr ':' '\n' <<<"$ORIGINAL_KEYCHAINS")
+            [[ "${#OLD[@]}" -gt 0 ]] && security list-keychains -d user -s "${OLD[@]}" >/dev/null 2>&1
+          fi
+          [[ -n "${KEYCHAIN_NAME:-}" ]] && security delete-keychain "$KEYCHAIN_NAME" >/dev/null 2>&1
+          rm -rf "$RUNNER_TEMP/remohop-teams-asc" "$RUNNER_TEMP/remohop-teams-devid.p12" "$RUNNER_TEMP/notary-result.json" "$RUNNER_TEMP/notary-log.json" "$RUNNER_TEMP/RemoHop-Teams-notarize.zip" "$RUNNER_TEMP/teams-upload" >/dev/null 2>&1
+          rm -f "$HOME/Library/LaunchAgents/com.remohop.app.plist" >/dev/null 2>&1
+          true
