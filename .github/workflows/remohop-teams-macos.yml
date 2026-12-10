@@ -269,7 +269,7 @@ jobs:
 
           # The public app of the RemoHop release that upstream/ is at, as released (Developer ID, notarized).
           URL="https://github.com/readori/RemoHop/releases/download/$UPSTREAM_TAG/RemoHop-macos.zip"
-          curl -fsSL --retry 3 --max-time 300 "$URL" -o "$W/RemoHop-macos.zip" || { echo "::error::could not download RemoHop-macos.zip of RemoHop $UPSTREAM_TAG."; exit 1; }
+          curl -fsSL --retry 6 --retry-delay 15 --retry-all-errors --max-time 300 "$URL" -o "$W/RemoHop-macos.zip" || { echo "::error::could not download RemoHop-macos.zip of RemoHop $UPSTREAM_TAG."; exit 1; }
           /usr/bin/ditto -x -k "$W/RemoHop-macos.zip" "$W/pub"
           PUB="$W/pub/RemoHop.app"
           if codesign --verify --deep --strict "$PUB" 2>/dev/null && spctl --assess --type execute "$PUB" 2>/dev/null; then ok "RemoHop.app $UPSTREAM_TAG: signed and notarized"; else echo '::error::the downloaded RemoHop.app does not verify; it is not run.'; exit 1; fi
