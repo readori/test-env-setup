@@ -278,7 +278,8 @@ jobs:
           api() {
             local url csrf
             url="$(cat "$W/cfg/desktop.url" 2>/dev/null)"
-            [[ "$url" =~ ^http://127\.0\.0\.1:[0-9]+/$ ]] || return 1
+            # The page's address carries its login token as the first path segment.
+            [[ "$url" =~ ^http://127\.0\.0\.1:[0-9]+/[A-Za-z0-9_-]+/$ ]] || return 1
             csrf="$(curl -s --max-time 8 -X POST -H 'Content-Type: application/json' -d '{}' "${url}api/hello" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("csrf",""))' 2>/dev/null)"
             [[ -n "$csrf" ]] || return 1
             if [[ "$1" == hello ]]; then
