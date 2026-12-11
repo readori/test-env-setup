@@ -1,0 +1,244 @@
+# RemoHop Teams license admin page on xunine, behind Cloudflare Tunnel and Access (the owner's
+# request of 2026-12-11: issue licenses while the Mac is off, with the login of panel.remohop.com).
+# workflow_dispatch only.
+#
+#   key   : make the online signing key once, on xunine, as the service user remohop-license
+#           (created if missing): /etc/remohop-license/online.key, 0600, in a 0700 directory. Prints
+#           only its public half (hex), for license.VendorKeys. Refuses if the key exists already.
+#           The private key is never read, printed or copied off the machine.
+#   panel : install /usr/local/bin/remohop-teams built from `ref` (the previous one kept as
+#           remohop-teams.bak), write /etc/remohop-license/admin.env (root 0600) from the secrets,
+#           and the unit remohop-license-admin: `remohop-teams license admin --dir
+#           /var/lib/remohop-license --key /etc/remohop-license/online.key --listen 127.0.0.1:8820
+#           --public-url https://HOST`, as remohop-license, sandboxed. Then the checks. Refuses
+#           without the key, or if something else listens on 8820.
+#   check : the checks only: unit state, key and directory modes, healthz, a request without an
+#           Access token refused (403), loopback-only listener; and from outside, whether
+#           https://HOST answers with the Cloudflare Access login.
+#
+# The Cloudflare side is the owner's (docs/SELLING.md in remohop-teams): HOST added to the Access
+# application of panel.remohop.com (same policy, so the same AUD tag), and a public hostname HOST
+# on xunine's tunnel to http://127.0.0.1:8820.
+#
+# Secrets: XUNINE_SSH_REMOHOP (SSH), TARGET_REPO_PAT (checkout of the private source, not
+# persisted), XUNINE_PANEL_CF_TEAM / XUNINE_PANEL_CF_AUD / XUNINE_PANEL_CF_EMAILS (the Access
+# application; XUNINE_LICENSE_CF_AUD, if set, replaces the AUD tag for an application of its own).
+#
+# Public log: no source, keys, env file contents, emails or AUD tags. Only versions, SHA-256 of the
+# binary, the public key, unit states, modes and check results.
+
+name: RemoHop license admin on xunine
+
+run-name: RemoHop license admin on xunine · ${{ inputs.mode }} · ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [check, key, panel]
+        default: check
+      ref:
+        description: 'readori/remohop-teams branch, tag or SHA to build (key, panel)'
+        required: false
+        default: 'main'
+        type: string
+      host:
+        description: 'The public hostname behind Cloudflare Access'
+        required: false
+        default: 'license.remohop.com'
+        type: string
+      ssh_user:
+        description: 'SSH user (empty = try root, ubuntu, opc)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remohop-xunine
+  cancel-in-progress: false
+
+jobs:
+  license:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      XUNINE_IP: 146.235.209.71
+      MODE: ${{ inputs.mode }}
+      REF: ${{ inputs.ref }}
+      PUBHOST: ${{ inputs.host }}
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          [[ "$REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#REF} -le 200 ]] || { echo '::error::bad ref'; exit 64; }
+          [[ "$PUBHOST" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo '::error::bad host'; exit 64; }
+
+      - name: SSH setup
+        env:
+          WANT: ${{ inputs.ssh_user }}
+          X_KEY: ${{ secrets.XUNINE_SSH_REMOHOP }}
+        run: |
+          set -euo pipefail
+          [[ -n "$X_KEY" ]] || { echo '::error::Missing secret XUNINE_SSH_REMOHOP'; exit 78; }
+          umask 077; d="$RUNNER_TEMP/ssh"; mkdir -p "$d"; cfg="$d/config"
+          printf '%s\n' "$X_KEY" | tr -d '\r' > "$d/key"
+          if head -1 "$d/key" | grep -q '^PuTTY-User-Key-File'; then
+            sudo apt-get install -y -qq putty-tools > /dev/null 2>&1 || { echo '::error::could not install putty-tools'; exit 1; }
+            puttygen "$d/key" -O private-openssh -o "$d/key.openssh" --old-passphrase /dev/null 2>/dev/null || { echo '::error::puttygen could not convert the key'; exit 1; }
+            mv "$d/key.openssh" "$d/key"; chmod 600 "$d/key"
+          fi
+          ssh-keyscan -T 15 -t ed25519 "$XUNINE_IP" 2>/dev/null > "$d/known"
+          [[ -s "$d/known" ]] || { echo '::error::ssh-keyscan got no host key'; exit 1; }
+          printf 'Host target\n  HostName %s\n  StrictHostKeyChecking yes\n  IdentityFile %s\n  UserKnownHostsFile %s\n  BatchMode yes\n  ConnectTimeout 20\n  LogLevel ERROR\n' \
+            "$XUNINE_IP" "$d/key" "$d/known" > "$cfg"
+          for u in ${WANT:-root ubuntu opc}; do
+            if timeout 60 ssh -F "$cfg" -l "$u" target true 2>/dev/null; then
+              echo "SSH_U=$u" >> "$GITHUB_ENV"; echo "SSH login works"
+              a=$(ssh -F "$cfg" -l "$u" target uname -m)
+              case "$a" in x86_64) echo "GOARCH=amd64" >> "$GITHUB_ENV";; aarch64) echo "GOARCH=arm64" >> "$GITHUB_ENV";; *) echo "::error::arch $a"; exit 1;; esac
+              echo "arch: $a"; exit 0
+            fi
+          done
+          echo '::error::SSH login failed'; exit 1
+
+      - name: Checkout source
+        if: inputs.mode != 'check'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/remohop-teams
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          submodules: true
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: inputs.mode != 'check'
+        with:
+          go-version-file: source/go.mod
+          cache: false
+
+      - name: Build remohop-teams for xunine
+        if: inputs.mode != 'check'
+        working-directory: source
+        run: |
+          set -euo pipefail
+          v="teams-$(git describe --tags --exact-match 2>/dev/null || echo "dev-$(git rev-parse --short HEAD)")"
+          CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w -X github.com/readori/RemoHop/internal/cli.Version=$v" \
+            -o "$RUNNER_TEMP/remohop-teams" ./cmd/remohop-teams
+          echo "built $v for linux/$GOARCH: sha256 $(sha256sum "$RUNNER_TEMP/remohop-teams" | cut -c1-64)"
+          rm -rf "$GITHUB_WORKSPACE/source"
+          scp -F "$RUNNER_TEMP/ssh/config" -q "$RUNNER_TEMP/remohop-teams" "$SSH_U@target:/tmp/remohop-teams.new"
+
+      - name: Run on xunine
+        env:
+          P_TEAM: ${{ secrets.XUNINE_PANEL_CF_TEAM }}
+          P_AUD: ${{ secrets.XUNINE_LICENSE_CF_AUD || secrets.XUNINE_PANEL_CF_AUD }}
+          P_EMAILS: ${{ secrets.XUNINE_PANEL_CF_EMAILS }}
+        run: |
+          set -euo pipefail
+          envfile=""
+          if [[ "$MODE" == panel ]]; then
+            [[ -n "$P_TEAM" && -n "$P_AUD" && -n "$P_EMAILS" ]] || { echo '::error::Missing XUNINE_PANEL_CF_TEAM / _AUD / _EMAILS'; exit 78; }
+            envfile=$(printf 'REMOHOP_LICENSE_CF_TEAM=%s\nREMOHOP_LICENSE_CF_AUD=%s\nREMOHOP_LICENSE_CF_EMAILS=%s\n' "$P_TEAM" "$P_AUD" "$P_EMAILS" | base64 -w0)
+            echo "::add-mask::$envfile"
+          fi
+          timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' bash -s" <<'REMOTE'
+          set -euo pipefail
+          U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
+          UNIT=remohop-license-admin; PORT=8820
+          checks() {
+            echo "unit $UNIT: $(systemctl is-active $UNIT 2>/dev/null || true)"
+            for p in $E $K $D $E/admin.env; do [[ -e $p ]] && echo "  $p: $(stat -c '%U %a' $p)" || echo "  $p: missing"; done
+            echo "remohop-teams: $($BIN version 2>/dev/null | head -1 || echo missing)"
+            echo "healthz: $(curl -s --max-time 5 http://127.0.0.1:$PORT/healthz || echo 'no answer')"
+            echo "without an Access token: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $PUBHOST" http://127.0.0.1:$PORT/ || true)"
+            echo "listeners on $PORT: $(ss -ltnH "sport = :$PORT" | awk '{print $4}' | sort -u | tr '\n' ' ')"
+          }
+          install_bin() {
+            [[ -f /tmp/remohop-teams.new ]] || { echo "no new binary"; exit 1; }
+            [[ -f $BIN ]] && cp -p $BIN $BIN.bak
+            install -m 0755 -o root -g root /tmp/remohop-teams.new $BIN; rm -f /tmp/remohop-teams.new
+            echo "installed: $($BIN version | head -1)"
+          }
+          user_dirs() {
+            id -u $U >/dev/null 2>&1 || useradd --system --home-dir $D --no-create-home --shell /usr/sbin/nologin $U
+            install -d -m 0700 -o $U -g $U $E $D
+          }
+          case "$MODE" in
+            check) checks ;;
+            key)
+              user_dirs
+              if [[ -e $K ]]; then echo "the online key exists already: not replaced"; rm -f /tmp/remohop-teams.new; exit 1; fi
+              install_bin
+              out=$(sudo -u $U $BIN license keygen --out $K)
+              pub=$(grep -oE '"[0-9a-f]{64}",' <<<"$out" | head -1)
+              [[ -n "$pub" ]] || { echo "keygen did not print a public key"; exit 1; }
+              echo "online key: $K ($(stat -c '%U %a' $K))"
+              echo "public key, for license.VendorKeys:"
+              echo "    $pub"
+              ;;
+            panel)
+              user_dirs
+              [[ -e $K ]] || { echo "no online key: run mode key first"; rm -f /tmp/remohop-teams.new; exit 1; }
+              other=$(ss -ltnpH "sport = :$PORT" | grep -v remohop-teams || true)
+              [[ -z "$other" ]] || { echo "something else listens on $PORT: refusing"; rm -f /tmp/remohop-teams.new; exit 1; }
+              install_bin
+              umask 077
+              printf '%s' "$ENVB64" | base64 -d > $E/admin.env.new
+              chown root:root $E/admin.env.new; chmod 600 $E/admin.env.new; mv $E/admin.env.new $E/admin.env
+              cat > /etc/systemd/system/$UNIT.service <<UNITEOF
+          [Unit]
+          Description=RemoHop Teams license admin page, behind Cloudflare Access
+          After=network-online.target
+          Wants=network-online.target
+
+          [Service]
+          User=$U
+          Group=$U
+          EnvironmentFile=$E/admin.env
+          ExecStart=$BIN license admin --dir $D --key $K --listen 127.0.0.1:$PORT --public-url https://$PUBHOST
+          Restart=always
+          RestartSec=5
+          UMask=0077
+          NoNewPrivileges=yes
+          ProtectSystem=strict
+          ProtectHome=yes
+          PrivateTmp=yes
+          PrivateDevices=yes
+          ReadWritePaths=$D
+          ProtectKernelTunables=yes
+          ProtectKernelModules=yes
+          ProtectControlGroups=yes
+          RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+          RestrictNamespaces=yes
+          LockPersonality=yes
+          CapabilityBoundingSet=
+
+          [Install]
+          WantedBy=multi-user.target
+          UNITEOF
+              systemctl daemon-reload
+              systemctl enable -q $UNIT
+              systemctl restart $UNIT
+              sleep 4
+              checks
+              systemctl is-active -q $UNIT || { echo "the unit is not active; its last log lines (no secrets are logged):"; journalctl -u $UNIT -n 15 --no-pager -o cat | grep -v '^REMOHOP_' ; exit 1; }
+              ;;
+          esac
+          REMOTE
+
+      - name: From outside
+        if: inputs.mode != 'key'
+        run: |
+          set -uo pipefail
+          code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$PUBHOST/" || true)
+          loc=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 15 "https://$PUBHOST/" || true)
+          if [[ "$loc" == *cloudflareaccess.com* ]]; then echo "https://$PUBHOST/: $code, to the Cloudflare Access login"
+          else echo "https://$PUBHOST/: $code (no Access login: hostname or Access application not set up yet)"; fi
