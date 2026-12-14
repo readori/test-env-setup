@@ -12,13 +12,14 @@
 #           /var/lib/remohop-license --key /etc/remohop-license/online.key --listen 127.0.0.1:8820
 #           --public-url https://HOST`, as remohop-license, sandboxed. Then the checks. Refuses
 #           without the key, or if something else listens on 8820.
-#   shop  : the license shop (`remohop-teams license shop`) for Paddle, on 127.0.0.1:8650, behind the
-#           public hostname `shop_host` (a tunnel route WITHOUT Access: Paddle's webhooks and the
+#   shop  : the license shop (`remohop-teams license shop`), selling through Stripe, on 127.0.0.1:8650,
+#           behind the public hostname `shop_host` (a tunnel route WITHOUT Access: the buy page's
+#           form, Stripe's webhooks and the
 #           buyers' /bind page must reach it). It signs with the online key and keeps licenses in
 #           the admin page's --dir, so the page lists every purchase. Installs remohop-teams built
 #           from `ref`, the secret files in /etc/remohop-license/shop (remohop-license 0600) and the
-#           sandboxed unit remohop-license-shop. `price` is the Paddle price ID, `from` the sender;
-#           `sandbox` uses Paddle's sandbox and the PADDLE_SANDBOX_* secrets. Then the checks.
+#           sandboxed unit remohop-license-shop. `price` is the Stripe price ID, `from` the sender;
+#           `test` uses Stripe's test mode and the STRIPE_TEST_* secrets. Then the checks.
 #   check : the checks only: unit state, key and directory modes, healthz, a request without an
 #           Access token refused (403), loopback-only listener; and from outside, whether
 #           https://HOST answers with the Cloudflare Access login.
@@ -30,7 +31,7 @@
 # Secrets: XUNINE_SSH_REMOHOP (SSH), TARGET_REPO_PAT (checkout of the private source, not
 # persisted), XUNINE_PANEL_CF_TEAM / XUNINE_PANEL_CF_AUD / XUNINE_PANEL_CF_EMAILS (the Access
 # application; XUNINE_LICENSE_CF_AUD, if set, replaces the AUD tag for an application of its own).
-# Shop: PADDLE_WEBHOOK_SECRET and PADDLE_API_KEY (PADDLE_SANDBOX_* with `sandbox`),
+# Shop: STRIPE_WEBHOOK_SECRET and STRIPE_API_KEY (STRIPE_TEST_* with `test`),
 # LICENSE_SMTP_HOST (host:port), LICENSE_SMTP_USER, LICENSE_SMTP_PASSWORD, and LICENSE_NOTIFY
 # (optional: an address that gets a copy of every license).
 #
@@ -64,7 +65,7 @@ on:
         default: 'shop.remohop.com'
         type: string
       price:
-        description: 'shop: the Paddle price ID (pri_...)'
+        description: 'shop: the Stripe price ID (price_...)'
         required: false
         default: ''
         type: string
@@ -73,8 +74,8 @@ on:
         required: false
         default: 'RemoHop <licenses@remohop.com>'
         type: string
-      sandbox:
-        description: "shop: use Paddle's sandbox"
+      test:
+        description: "shop: use Stripe's test mode"
         type: boolean
         default: true
       ssh_user:
@@ -102,7 +103,7 @@ jobs:
       SHOPHOST: ${{ inputs.shop_host }}
       PRICE: ${{ inputs.price }}
       FROM: ${{ inputs.from }}
-      SANDBOX: ${{ inputs.sandbox }}
+      TESTMODE: ${{ inputs.test }}
     steps:
       - name: Validate inputs
         run: |
@@ -112,7 +113,7 @@ jobs:
             [[ "$h" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo '::error::bad host'; exit 64; }
           done
           if [[ "$MODE" == shop ]]; then
-            [[ "$PRICE" =~ ^pri_[a-z0-9]{10,40}$ ]] || { echo '::error::price must be a Paddle price ID (pri_...)'; exit 64; }
+            [[ "$PRICE" =~ ^price_[A-Za-z0-9]{8,64}$ ]] || { echo '::error::price must be a Stripe price ID (price_...)'; exit 64; }
             [[ "$FROM" =~ ^[A-Za-z0-9\ ._-]*\<?[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\>?$ && "$FROM" != *"'"* ]] || { echo '::error::bad from'; exit 64; }
           fi
 
@@ -179,8 +180,8 @@ jobs:
           P_TEAM: ${{ secrets.XUNINE_PANEL_CF_TEAM }}
           P_AUD: ${{ secrets.XUNINE_LICENSE_CF_AUD || secrets.XUNINE_PANEL_CF_AUD }}
           P_EMAILS: ${{ secrets.XUNINE_PANEL_CF_EMAILS }}
-          S_HOOK: ${{ inputs.sandbox && secrets.PADDLE_SANDBOX_WEBHOOK_SECRET || secrets.PADDLE_WEBHOOK_SECRET }}
-          S_API: ${{ inputs.sandbox && secrets.PADDLE_SANDBOX_API_KEY || secrets.PADDLE_API_KEY }}
+          S_HOOK: ${{ inputs.test && secrets.STRIPE_TEST_WEBHOOK_SECRET || secrets.STRIPE_WEBHOOK_SECRET }}
+          S_API: ${{ inputs.test && secrets.STRIPE_TEST_API_KEY || secrets.STRIPE_API_KEY }}
           S_SMTP: ${{ secrets.LICENSE_SMTP_HOST }}
           S_SMTPUSER: ${{ secrets.LICENSE_SMTP_USER }}
           S_SMTPPASS: ${{ secrets.LICENSE_SMTP_PASSWORD }}
@@ -189,7 +190,7 @@ jobs:
           set -euo pipefail
           envfile=""; shopb=""
           if [[ "$MODE" == shop ]]; then
-            [[ -n "$S_HOOK" && -n "$S_API" ]] || { echo '::error::Missing the Paddle secrets (PADDLE_WEBHOOK_SECRET / PADDLE_API_KEY, or PADDLE_SANDBOX_* with sandbox)'; exit 78; }
+            [[ -n "$S_HOOK" && -n "$S_API" ]] || { echo '::error::Missing the Stripe secrets (STRIPE_WEBHOOK_SECRET / STRIPE_API_KEY, or STRIPE_TEST_* with test)'; exit 78; }
             [[ -n "$S_SMTP" && -n "$S_SMTPUSER" && -n "$S_SMTPPASS" ]] || { echo '::error::Missing LICENSE_SMTP_HOST / _USER / _PASSWORD'; exit 78; }
             [[ "$S_SMTP" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { echo '::error::LICENSE_SMTP_HOST must be host:port'; exit 64; }
             # One line per file, NAME=base64(value); the machine writes each to a 0600 file.
@@ -203,7 +204,7 @@ jobs:
             echo "::add-mask::$envfile"
           fi
           timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
-            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' SANDBOX='$SANDBOX' bash -s" <<'REMOTE'
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' bash -s" <<'REMOTE'
           set -euo pipefail
           U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
           UNIT=remohop-license-admin; PORT=8820
@@ -228,7 +229,9 @@ jobs:
           shopchecks() {
             echo "unit remohop-license-shop: $(systemctl is-active remohop-license-shop 2>/dev/null || true)"
             [[ -d $E/shop ]] && for f in $E/shop/*; do echo "  $f: $(stat -c '%U %a' $f)"; done
-            echo "unsigned webhook: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8650/paddle/webhook || true)"
+            echo "healthz: $(curl -s --max-time 5 http://127.0.0.1:8650/healthz || true)"
+            echo "unsigned webhook: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8650/stripe/webhook || true)"
+            echo "checkout without users: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -d 'users=0' http://127.0.0.1:8650/checkout || true)"
             echo "bind page without a token: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8650/bind || true)"
             echo "listeners on 8650: $(ss -ltnH 'sport = :8650' | awk '{print $4}' | sort -u | tr '\n' ' ')"
           }
@@ -305,11 +308,10 @@ jobs:
                 printf '%s' "$val" | base64 -d > $E/shop/$name.new; chown $U:$U $E/shop/$name.new; chmod 600 $E/shop/$name.new; mv $E/shop/$name.new $E/shop/$name
               done
               [[ -s $E/shop/notify ]] || rm -f $E/shop/notify
-              SB=""; [[ "$SANDBOX" == true ]] && SB=--sandbox
               NOTIFY=""; [[ -s $E/shop/notify ]] && NOTIFY="--notify $(cat $E/shop/notify)"
               cat > /etc/systemd/system/remohop-license-shop.service <<UNITEOF
           [Unit]
-          Description=RemoHop Teams license shop (Paddle webhooks)
+          Description=RemoHop Teams license shop (Stripe)
           After=network-online.target
           Wants=network-online.target
 
@@ -319,7 +321,7 @@ jobs:
           ExecStart=$BIN license shop --key $K --dir $D --price $PRICE \\
             --webhook-secret-file $E/shop/webhook-secret --api-key-file $E/shop/api-key \\
             --smtp $(cat $E/shop/smtp) --smtp-user $(cat $E/shop/smtp-user) --smtp-password-file $E/shop/smtp-pass \\
-            --from "$FROM" $NOTIFY --url https://$SHOPHOST --listen 127.0.0.1:8650 $SB
+            --from "$FROM" $NOTIFY --url https://$SHOPHOST --site https://remohop.com --listen 127.0.0.1:8650
           Restart=always
           RestartSec=5
           UMask=0077
@@ -345,7 +347,7 @@ jobs:
               systemctl enable -q remohop-license-shop
               systemctl restart remohop-license-shop
               sleep 4
-              echo "shop for ${PRICE} ($([[ -n $SB ]] && echo sandbox || echo live)), signing with the online key"
+              echo "shop for ${PRICE} ($([[ $TESTMODE == true ]] && echo test mode || echo live)), signing with the online key"
               shopchecks
               systemctl is-active -q remohop-license-shop || { echo "the shop is not active; its last log lines:"; journalctl -u remohop-license-shop -n 15 --no-pager -o cat | grep -viE 'secret|password|api.key|smtp-user' ; exit 1; }
               ;;
@@ -357,7 +359,7 @@ jobs:
         run: |
           set -uo pipefail
           if [[ "$MODE" == shop || "$MODE" == check ]]; then
-            echo "https://$SHOPHOST/bind: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SHOPHOST/bind" || true) (400 or 404 without a token: the shop answers; 530/502: no tunnel route yet)"
+            echo "https://$SHOPHOST/healthz: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SHOPHOST/healthz" || true) (200: the shop answers; 530/502/404: no tunnel route yet)"
           fi
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$PUBHOST/" || true)
           loc=$(curl -s -o /dev/null -w '%{redirect_url}' --max-time 15 "https://$PUBHOST/" || true)
