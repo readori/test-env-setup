@@ -221,7 +221,7 @@ jobs:
         run: |
           set -o pipefail
           # Result lines plus failing-test output only, bounded.
-          cargo test --workspace --all-features --locked 2>&1 \
+          cargo test --workspace --all-features --locked --no-fail-fast 2>&1 \
             | grep -a -v -E '^\s+Running |^\s+Compiling |^\s+Doc-tests |^test .* \.\.\. ok$|^running [0-9]+ tests?$|^$' \
             | cut -c1-2000 | tail -n 1500
 
