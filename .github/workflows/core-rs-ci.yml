@@ -436,9 +436,13 @@ jobs:
       - name: Shared unit tests (macOS)
         if: always() && env.XC_PROJECT != '' && env.XC_SHARED_TESTS != ''
         run: |
+          set +e
           xcodebuild test -project "$XC_PROJECT" -scheme "$XC_SHARED_TESTS" -configuration Debug \
-            -destination 'platform=macOS' -derivedDataPath apple/build/dd -quiet \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+            -destination 'platform=macOS' -derivedDataPath apple/build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" > "$RUNNER_TEMP/xctest.log" 2>&1
+          rc=$?
+          grep -E "Executed [0-9]+ tests?|error:|failed \(|\*\* TEST (SUCCEEDED|FAILED) \*\*" "$RUNNER_TEMP/xctest.log" | head -n 200
+          exit "$rc"
       - name: Bindings verdict
         if: always() && steps.bindings.outcome == 'failure'
         run: |
