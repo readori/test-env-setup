@@ -216,6 +216,8 @@ jobs:
           restore-keys: |
             core-rs-cargo-${{ runner.os }}-
       - name: cargo test
+        env:
+          CARGO_TERM_COLOR: never
         run: |
           set -o pipefail
           # Result lines plus failing-test output only, bounded.
@@ -377,6 +379,8 @@ jobs:
       - name: Generate Swift bindings
         run: apple/Scripts/gen-bindings.sh
       - name: Committed bindings are current
+        id: bindings
+        continue-on-error: true
         run: |
           if ! git diff --exit-code --stat -- apple/Bindings/Generated; then
             echo "::error::apple/Bindings/Generated is stale; run apple/Scripts/gen-bindings.sh and commit the result."
@@ -418,23 +422,28 @@ jobs:
             -destination 'generic/platform=iOS' -derivedDataPath apple/build/dd -quiet \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - name: Build iOS Simulator (unsigned)
-        if: always()
+        if: always() && env.XC_PROJECT != ''
         run: |
           xcodebuild build -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath apple/build/dd -quiet \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - name: Build macOS (unsigned)
-        if: always()
+        if: always() && env.XC_PROJECT != ''
         run: |
           xcodebuild build -project "$XC_PROJECT" -scheme "$XC_MAC" -configuration Debug \
             -destination 'generic/platform=macOS' -derivedDataPath apple/build/dd -quiet \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - name: Shared unit tests (macOS)
-        if: always() && env.XC_SHARED_TESTS != ''
+        if: always() && env.XC_PROJECT != '' && env.XC_SHARED_TESTS != ''
         run: |
           xcodebuild test -project "$XC_PROJECT" -scheme "$XC_SHARED_TESTS" -configuration Debug \
             -destination 'platform=macOS' -derivedDataPath apple/build/dd -quiet \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Bindings verdict
+        if: always() && steps.bindings.outcome == 'failure'
+        run: |
+          echo '::error::Committed Swift bindings are stale (the build above used freshly generated ones).'
+          exit 1
       - name: Extension binary sizes
         if: always()
         run: |
