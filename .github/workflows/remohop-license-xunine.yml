@@ -20,6 +20,10 @@
 #           from `ref`, the secret files in /etc/remohop-license/shop (remohop-license 0600) and the
 #           sandboxed unit remohop-license-shop. `price` is the Stripe price ID, `from` the sender;
 #           `test` uses Stripe's test mode and the STRIPE_TEST_* secrets. Then the checks.
+#   clean-test : move the shop's orders made before `before` (an ISO time: the switch from Stripe's
+#           test mode to live) out of the licenses directory, into $D/test-orders-removed/, so the
+#           admin page lists real sales only. Moves, not deletes: the files stay on the machine.
+#           Prints counts only. Then the checks.
 #   check : the checks only: unit state, key and directory modes, healthz, a request without an
 #           Access token refused (403), loopback-only listener; and from outside, whether
 #           https://HOST answers with the Cloudflare Access login.
@@ -49,7 +53,7 @@ on:
     inputs:
       mode:
         type: choice
-        options: [check, key, panel, shop]
+        options: [check, key, panel, shop, clean-test]
         default: check
       ref:
         description: 'readori/remohop-teams branch, tag or SHA to build (key, panel)'
@@ -95,6 +99,11 @@ on:
         description: "shop: use Stripe's test mode"
         type: boolean
         default: true
+      before:
+        description: "clean-test: orders made before this UTC time are test orders (e.g. 2026-12-15T01:59:00Z)"
+        required: false
+        default: ''
+        type: string
       ssh_user:
         description: 'SSH user (empty = try root, ubuntu, opc)'
         required: false
@@ -123,6 +132,7 @@ jobs:
       TESTMODE: ${{ inputs.test }}
       CFACCOUNT: ${{ inputs.cf_account }}
       REPLYTO: ${{ inputs.reply_to }}
+      BEFORE: ${{ inputs.before }}
     steps:
       - name: Validate inputs
         run: |
@@ -131,6 +141,9 @@ jobs:
           for h in "$PUBHOST" "$SHOPHOST"; do
             [[ "$h" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || { echo '::error::bad host'; exit 64; }
           done
+          if [[ "$MODE" == clean-test ]]; then
+            [[ "$BEFORE" =~ ^20[0-9]{2}-[01][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z$ ]] || { echo '::error::before must be a UTC time like 2026-12-15T01:59:00Z'; exit 64; }
+          fi
           if [[ "$MODE" == shop ]]; then
             [[ "$PRICE" =~ ^price_[A-Za-z0-9]{8,64}$ ]] || { echo '::error::price must be a Stripe price ID (price_...)'; exit 64; }
             [[ "$CFACCOUNT" =~ ^[0-9a-f]{32}$ ]] || { echo '::error::cf_account must be the Cloudflare account ID (32 hex characters)'; exit 64; }
@@ -167,7 +180,7 @@ jobs:
           echo '::error::SSH login failed'; exit 1
 
       - name: Checkout source
-        if: inputs.mode != 'check'
+        if: inputs.mode != 'check' && inputs.mode != 'clean-test'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/remohop-teams
@@ -179,13 +192,13 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: inputs.mode != 'check'
+        if: inputs.mode != 'check' && inputs.mode != 'clean-test'
         with:
           go-version-file: source/go.mod
           cache: false
 
       - name: Build remohop-teams for xunine
-        if: inputs.mode != 'check'
+        if: inputs.mode != 'check' && inputs.mode != 'clean-test'
         working-directory: source
         run: |
           set -euo pipefail
@@ -223,7 +236,7 @@ jobs:
             echo "::add-mask::$envfile"
           fi
           timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
-            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' bash -s" <<'REMOTE'
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' BEFORE='$BEFORE' bash -s" <<'REMOTE'
           set -euo pipefail
           U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
           UNIT=remohop-license-admin; PORT=8820
@@ -255,6 +268,16 @@ jobs:
             echo "listeners on 8650: $(ss -ltnH 'sport = :8650' | awk '{print $4}' | sort -u | tr '\n' ' ')"
           }
           case "$MODE" in
+            clean-test)
+              # Test orders: the shop's order files last written before BEFORE. A license
+              # issued later from a test order's bind link would be newer; none was.
+              R=$D/test-orders-removed; install -d -m 0700 -o $U -g $U $R $R/pending
+              n=0; p=0
+              while IFS= read -r -d '' f; do mv -n "$f" $R/; n=$((n+1)); done < <(find $D -maxdepth 1 -name 'ord_*.json' ! -newermt "$BEFORE" -print0)
+              while IFS= read -r -d '' f; do mv -n "$f" $R/pending/; p=$((p+1)); done < <(find $D/pending -maxdepth 1 -name 'ord_*.json' ! -newermt "$BEFORE" -print0 2>/dev/null)
+              echo "moved to $R: $n issued, $p waiting for team IDs (made before $BEFORE)"
+              echo "left: $(find $D -maxdepth 1 -name 'ord_*.json' | wc -l) issued, $(find $D/pending -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) waiting for team IDs"
+              checks ;;
             check)
               checks
               if systemctl cat remohop-license-shop >/dev/null 2>&1; then
