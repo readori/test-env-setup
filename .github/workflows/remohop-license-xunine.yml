@@ -32,7 +32,8 @@
 # persisted), XUNINE_PANEL_CF_TEAM / XUNINE_PANEL_CF_AUD / XUNINE_PANEL_CF_EMAILS (the Access
 # application; XUNINE_LICENSE_CF_AUD, if set, replaces the AUD tag for an application of its own).
 # Shop: STRIPE_WEBHOOK_SECRET and STRIPE_API_KEY (STRIPE_TEST_* with `test`),
-# LICENSE_SMTP_HOST (host:port), LICENSE_SMTP_USER, LICENSE_SMTP_PASSWORD, and LICENSE_NOTIFY
+# LICENSE_CF_EMAIL_TOKEN (a Cloudflare API token with Email Sending Write; the mail goes through
+# Cloudflare Email Sending in the account `cf_account`), and LICENSE_NOTIFY
 # (optional: an address that gets a copy of every license).
 #
 # Public log: no source, keys, env file contents, emails or AUD tags. Only versions, SHA-256 of the
@@ -74,6 +75,16 @@ on:
         required: false
         default: 'RemoHop <licenses@remohop.com>'
         type: string
+      cf_account:
+        description: 'shop: the Cloudflare account ID that sends the mail (Email Sending)'
+        required: false
+        default: ''
+        type: string
+      reply_to:
+        description: "shop: where buyers' replies go"
+        required: false
+        default: 'info@remohop.com'
+        type: string
       test:
         description: "shop: use Stripe's test mode"
         type: boolean
@@ -104,6 +115,8 @@ jobs:
       PRICE: ${{ inputs.price }}
       FROM: ${{ inputs.from }}
       TESTMODE: ${{ inputs.test }}
+      CFACCOUNT: ${{ inputs.cf_account }}
+      REPLYTO: ${{ inputs.reply_to }}
     steps:
       - name: Validate inputs
         run: |
@@ -114,6 +127,8 @@ jobs:
           done
           if [[ "$MODE" == shop ]]; then
             [[ "$PRICE" =~ ^price_[A-Za-z0-9]{8,64}$ ]] || { echo '::error::price must be a Stripe price ID (price_...)'; exit 64; }
+            [[ "$CFACCOUNT" =~ ^[0-9a-f]{32}$ ]] || { echo '::error::cf_account must be the Cloudflare account ID (32 hex characters)'; exit 64; }
+            [[ "$REPLYTO" =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] || { echo '::error::bad reply_to'; exit 64; }
             [[ "$FROM" =~ ^[A-Za-z0-9\ ._-]*\<?[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\>?$ && "$FROM" != *"'"* ]] || { echo '::error::bad from'; exit 64; }
           fi
 
@@ -182,19 +197,16 @@ jobs:
           P_EMAILS: ${{ secrets.XUNINE_PANEL_CF_EMAILS }}
           S_HOOK: ${{ inputs.test && secrets.STRIPE_TEST_WEBHOOK_SECRET || secrets.STRIPE_WEBHOOK_SECRET }}
           S_API: ${{ inputs.test && secrets.STRIPE_TEST_API_KEY || secrets.STRIPE_API_KEY }}
-          S_SMTP: ${{ secrets.LICENSE_SMTP_HOST }}
-          S_SMTPUSER: ${{ secrets.LICENSE_SMTP_USER }}
-          S_SMTPPASS: ${{ secrets.LICENSE_SMTP_PASSWORD }}
+          S_CFTOKEN: ${{ secrets.LICENSE_CF_EMAIL_TOKEN }}
           S_NOTIFY: ${{ secrets.LICENSE_NOTIFY }}
         run: |
           set -euo pipefail
           envfile=""; shopb=""
           if [[ "$MODE" == shop ]]; then
             [[ -n "$S_HOOK" && -n "$S_API" ]] || { echo '::error::Missing the Stripe secrets (STRIPE_WEBHOOK_SECRET / STRIPE_API_KEY, or STRIPE_TEST_* with test)'; exit 78; }
-            [[ -n "$S_SMTP" && -n "$S_SMTPUSER" && -n "$S_SMTPPASS" ]] || { echo '::error::Missing LICENSE_SMTP_HOST / _USER / _PASSWORD'; exit 78; }
-            [[ "$S_SMTP" =~ ^[A-Za-z0-9.-]+:[0-9]+$ ]] || { echo '::error::LICENSE_SMTP_HOST must be host:port'; exit 64; }
+            [[ -n "$S_CFTOKEN" ]] || { echo '::error::Missing LICENSE_CF_EMAIL_TOKEN'; exit 78; }
             # One line per file, NAME=base64(value); the machine writes each to a 0600 file.
-            shopb=$(for kv in "webhook-secret=$S_HOOK" "api-key=$S_API" "smtp-pass=$S_SMTPPASS" "smtp=$S_SMTP" "smtp-user=$S_SMTPUSER" "notify=$S_NOTIFY"; do
+            shopb=$(for kv in "webhook-secret=$S_HOOK" "api-key=$S_API" "cf-token=$S_CFTOKEN" "notify=$S_NOTIFY"; do
               printf '%s=%s\n' "${kv%%=*}" "$(printf '%s' "${kv#*=}" | base64 -w0)"; done | base64 -w0)
             echo "::add-mask::$shopb"
           fi
@@ -204,7 +216,7 @@ jobs:
             echo "::add-mask::$envfile"
           fi
           timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
-            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' bash -s" <<'REMOTE'
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' bash -s" <<'REMOTE'
           set -euo pipefail
           U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
           UNIT=remohop-license-admin; PORT=8820
@@ -320,7 +332,7 @@ jobs:
           Group=$U
           ExecStart=$BIN license shop --key $K --dir $D --price $PRICE \\
             --webhook-secret-file $E/shop/webhook-secret --api-key-file $E/shop/api-key \\
-            --smtp $(cat $E/shop/smtp) --smtp-user $(cat $E/shop/smtp-user) --smtp-password-file $E/shop/smtp-pass \\
+            --cf-account $CFACCOUNT --cf-token-file $E/shop/cf-token --reply-to $REPLYTO \\
             --from "$FROM" $NOTIFY --url https://$SHOPHOST --site https://remohop.com --listen 127.0.0.1:8650
           Restart=always
           RestartSec=5
@@ -349,7 +361,7 @@ jobs:
               sleep 4
               echo "shop for ${PRICE} ($([[ $TESTMODE == true ]] && echo test mode || echo live)), signing with the online key"
               shopchecks
-              systemctl is-active -q remohop-license-shop || { echo "the shop is not active; its last log lines:"; journalctl -u remohop-license-shop -n 15 --no-pager -o cat | grep -viE 'secret|password|api.key|smtp-user' ; exit 1; }
+              systemctl is-active -q remohop-license-shop || { echo "the shop is not active; its last log lines:"; journalctl -u remohop-license-shop -n 15 --no-pager -o cat | grep -viE 'secret|password|api.key|token' ; exit 1; }
               ;;
           esac
           REMOTE
