@@ -322,7 +322,10 @@ jobs:
               install_bin
               systemctl restart $UNIT 2>/dev/null || true
               umask 077; install -d -m 0700 -o $U -g $U $E/shop
-              printf '%s' "$SHOPB64" | base64 -d | while IFS='=' read -r name val; do
+              # Split at the first "=" by hand: read with IFS='=' drops the
+              # base64 padding at the end of the line.
+              printf '%s' "$SHOPB64" | base64 -d | while read -r line; do
+                name=${line%%=*}; val=${line#*=}
                 [[ "$name" =~ ^[a-z-]+$ ]] || continue
                 printf '%s' "$val" | base64 -d > $E/shop/$name.new; chown $U:$U $E/shop/$name.new; chmod 600 $E/shop/$name.new; mv $E/shop/$name.new $E/shop/$name
               done
