@@ -18,7 +18,9 @@
 #           buyers' /bind page must reach it). It signs with the online key and keeps licenses in
 #           the admin page's --dir, so the page lists every purchase. Installs remohop-teams built
 #           from `ref`, the secret files in /etc/remohop-license/shop (remohop-license 0600) and the
-#           sandboxed unit remohop-license-shop. `price` is the Stripe price ID, `from` the sender;
+#           sandboxed unit remohop-license-shop. `price` is the Stripe price ID (one-time),
+#           `price_yearly` the recurring yearly one and `portal_url` the customer portal's login link
+#           (both or neither: buyers may then subscribe), `from` the sender;
 #           `test` uses Stripe's test mode and the STRIPE_TEST_* secrets. Then the checks.
 #   clean-test : move the shop's orders made before `before` (an ISO time: the switch from Stripe's
 #           test mode to live) out of the licenses directory, into $D/test-orders-removed/, so the
@@ -75,6 +77,16 @@ on:
         required: false
         default: ''
         type: string
+      price_yearly:
+        description: "shop: the recurring yearly Stripe price ID (price_...), '' for one-time sales only"
+        required: false
+        default: ''
+        type: string
+      portal_url:
+        description: "shop: the Stripe customer portal's login link (https://billing.stripe.com/p/login/...), with price_yearly"
+        required: false
+        default: ''
+        type: string
       from:
         description: 'shop: the sender of license emails, e.g. RemoHop <licenses@remohop.com>'
         required: false
@@ -128,6 +140,8 @@ jobs:
       PUBHOST: ${{ inputs.host }}
       SHOPHOST: ${{ inputs.shop_host }}
       PRICE: ${{ inputs.price }}
+      PRICEY: ${{ inputs.price_yearly }}
+      PORTAL: ${{ inputs.portal_url }}
       FROM: ${{ inputs.from }}
       TESTMODE: ${{ inputs.test }}
       CFACCOUNT: ${{ inputs.cf_account }}
@@ -146,6 +160,10 @@ jobs:
           fi
           if [[ "$MODE" == shop ]]; then
             [[ "$PRICE" =~ ^price_[A-Za-z0-9]{8,64}$ ]] || { echo '::error::price must be a Stripe price ID (price_...)'; exit 64; }
+            if [[ -n "$PRICEY$PORTAL" ]]; then
+              [[ "$PRICEY" =~ ^price_[A-Za-z0-9]{8,64}$ ]] || { echo '::error::price_yearly must be a Stripe price ID (price_...)'; exit 64; }
+              [[ "$PORTAL" =~ ^https://billing\.stripe\.com/p/login/[A-Za-z0-9_]{6,80}$ ]] || { echo '::error::portal_url must be the customer portal login link (https://billing.stripe.com/p/login/...)'; exit 64; }
+            fi
             [[ "$CFACCOUNT" =~ ^[0-9a-f]{32}$ ]] || { echo '::error::cf_account must be the Cloudflare account ID (32 hex characters)'; exit 64; }
             [[ "$REPLYTO" =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] || { echo '::error::bad reply_to'; exit 64; }
             [[ "$FROM" =~ ^[A-Za-z0-9\ ._-]*\<?[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\>?$ && "$FROM" != *"'"* ]] || { echo '::error::bad from'; exit 64; }
@@ -236,7 +254,7 @@ jobs:
             echo "::add-mask::$envfile"
           fi
           timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
-            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' BEFORE='$BEFORE' bash -s" <<'REMOTE'
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' PRICEY='$PRICEY' PORTAL='$PORTAL' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' BEFORE='$BEFORE' bash -s" <<'REMOTE'
           set -euo pipefail
           U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
           UNIT=remohop-license-admin; PORT=8820
@@ -292,9 +310,9 @@ jobs:
                 # shop's own message, order ID, counts and the first characters of a license ID.
                 echo "shop orders in the last day:"
                 journalctl -u remohop-license-shop --since -1d --no-pager -o cat |
-                  grep -E 'msg="shop: (checkout started|waiting for the buyer|license issued|could not (issue|sign|send))' | tail -n 15 |
+                  grep -E 'msg="shop: (checkout started|waiting for the buyer|license issued|refunded|reminder sent|could not|the Stripe key may not)' | tail -n 15 |
                   sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(lic_[0-9a-f]{6})[0-9a-f]+/\1…/g; s/ (customer|email|session)=("[^"]*"|[^ ]*)//g' || true
-                echo "files in the licenses directory: $(find /var/lib/remohop-license -maxdepth 1 -name 'ord_*.json' 2>/dev/null | wc -l) bought, $(find /var/lib/remohop-license/pending -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) waiting for team IDs, $(find /var/lib/remohop-license/manual -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) issued by hand"
+                echo "files in the licenses directory: $(find /var/lib/remohop-license -maxdepth 1 -name 'ord_*.json' 2>/dev/null | wc -l) bought, $(find /var/lib/remohop-license/pending -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) waiting for team IDs, $(find /var/lib/remohop-license/manual -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) issued by hand, $(find /var/lib/remohop-license/refunded -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) refunded, $(find /var/lib/remohop-license/subscriptions -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) subscriptions heard of"
               fi ;;
             key)
               user_dirs
@@ -371,6 +389,7 @@ jobs:
               done
               [[ -s $E/shop/notify ]] || rm -f $E/shop/notify
               NOTIFY=""; [[ -s $E/shop/notify ]] && NOTIFY="--notify $(cat $E/shop/notify)"
+              SUBS=""; [[ -n "$PRICEY" ]] && SUBS="--price-yearly $PRICEY --portal-url $PORTAL"
               cat > /etc/systemd/system/remohop-license-shop.service <<UNITEOF
           [Unit]
           Description=RemoHop Teams license shop (Stripe)
@@ -380,7 +399,7 @@ jobs:
           [Service]
           User=$U
           Group=$U
-          ExecStart=$BIN license shop --key $K --dir $D --price $PRICE \\
+          ExecStart=$BIN license shop --key $K --dir $D --price $PRICE $SUBS \\
             --webhook-secret-file $E/shop/webhook-secret --api-key-file $E/shop/api-key \\
             --cf-account $CFACCOUNT --cf-token-file $E/shop/cf-token --reply-to $REPLYTO \\
             --from "$FROM" $NOTIFY --url https://$SHOPHOST --site https://remohop.com --listen 127.0.0.1:8650
@@ -409,7 +428,7 @@ jobs:
               systemctl enable -q remohop-license-shop
               systemctl restart remohop-license-shop
               sleep 4
-              echo "shop for ${PRICE} ($([[ $TESTMODE == true ]] && echo test mode || echo live)), signing with the online key"
+              echo "shop for ${PRICE}${PRICEY:+ and yearly ${PRICEY}} ($([[ $TESTMODE == true ]] && echo test mode || echo live)), signing with the online key"
               shopchecks
               systemctl is-active -q remohop-license-shop || { echo "the shop is not active; its last log lines:"; journalctl -u remohop-license-shop -n 15 --no-pager -o cat | grep -viE 'secret|password|api.key|token' ; exit 1; }
               ;;
