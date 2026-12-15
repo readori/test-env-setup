@@ -255,7 +255,16 @@ jobs:
             echo "listeners on 8650: $(ss -ltnH 'sport = :8650' | awk '{print $4}' | sort -u | tr '\n' ' ')"
           }
           case "$MODE" in
-            check) checks; systemctl cat remohop-license-shop >/dev/null 2>&1 && shopchecks || true ;;
+            check)
+              checks
+              if systemctl cat remohop-license-shop >/dev/null 2>&1; then
+                shopchecks || true
+                # The shop's recent errors, for a failed checkout or mail. The log is public:
+                # addresses and anything shaped like a Stripe key or secret are masked.
+                echo "shop errors in the last day (masked):"
+                journalctl -u remohop-license-shop --since -1d --no-pager -o cat | grep -E ' (ERROR|WARN) |level=(ERROR|WARN)' | tail -n 10 |
+                  sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig' || true
+              fi ;;
             key)
               user_dirs
               if [[ -e $K ]]; then echo "the online key exists already: not replaced"; rm -f /tmp/remohop-teams.new; exit 1; fi
