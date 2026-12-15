@@ -6,7 +6,7 @@
 #            (bundle size from governance/budgets.json).
 #   smoke  : (optional, on by default) Playwright Chromium opens the single-file build, a bot plays
 #            desktop + phone viewports; fails on any page/console error.
-#            Screenshots stay on the runner: they are NOT uploaded. Runs as 3 parallel shards (matrix).
+#            Screenshots stay on the runner: they are NOT uploaded. Runs as 5 parallel shards (matrix).
 #
 # No Steam, Apple or Cloudflare credentials are used by this workflow. Desktop/iOS packaging and
 # playtest deploys are separate workflows, added later (private repo governance/roadmap.md).
@@ -53,15 +53,16 @@ env:
 
 jobs:
   verify:
-    name: Verify game (smoke shard ${{ matrix.shard }}/3)
+    name: Verify game (smoke shard ${{ matrix.shard }}/5)
     runs-on: ubuntu-latest
     timeout-minutes: 80
-    # The smoke suite outgrew one 80-minute job (private T106), so it runs as 3 parallel shards.
+    # The smoke suite outgrew one 80-minute job (private T106), so it runs as parallel shards: 3 (private T106), then 5 (private T175)
+    # because some hosted runners render 4-7x slower and a ~45-minute shard then hit the 75-minute smoke cap.
     # Every shard repeats typecheck/tests/build (~3 min); tools/smoke.cjs reads SMOKE_SHARD=i/n.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5]
 
     steps:
       - name: Validate request and credentials
@@ -209,7 +210,7 @@ jobs:
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
         env:
           CI: 'true'
-          SMOKE_SHARD: ${{ matrix.shard }}/3
+          SMOKE_SHARD: ${{ matrix.shard }}/5
         run: |
           set -euo pipefail
           SINGLE=1 npx vite build --logLevel error
