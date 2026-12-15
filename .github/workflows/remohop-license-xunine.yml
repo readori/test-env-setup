@@ -263,7 +263,7 @@ jobs:
                 # addresses and anything shaped like a Stripe key or secret are masked.
                 echo "shop errors in the last day (masked):"
                 journalctl -u remohop-license-shop --since -1d --no-pager -o cat | grep -E ' (ERROR|WARN) |level=(ERROR|WARN)' | tail -n 10 |
-                  sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig' || true
+                  sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/acct_[A-Za-z0-9]+/<account>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig' || true
                 # What the shop did with orders (checkouts started, paid orders waiting for team
                 # IDs, licenses issued), so a test purchase can be followed from here. Only the
                 # shop's own message, order ID, counts and the first characters of a license ID.
