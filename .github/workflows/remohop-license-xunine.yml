@@ -33,8 +33,9 @@
 # application; XUNINE_LICENSE_CF_AUD, if set, replaces the AUD tag for an application of its own).
 # Shop: STRIPE_WEBHOOK_SECRET and STRIPE_API_KEY (STRIPE_TEST_* with `test`),
 # LICENSE_CF_EMAIL_TOKEN (a Cloudflare API token with Email Sending Write; the mail goes through
-# Cloudflare Email Sending in the account `cf_account`), and LICENSE_NOTIFY
-# (optional: an address that gets a copy of every license).
+# Cloudflare Email Sending in the account `cf_account`), and LICENSE_NOTIFY (optional: an
+# address that gets a copy of every license; without it, the `notify` input, by default the
+# CloudMail mailbox info@remohop.com, so every license sold shows up there).
 #
 # Public log: no source, keys, env file contents, emails or AUD tags. Only versions, SHA-256 of the
 # binary, the public key, unit states, modes and check results.
@@ -82,6 +83,11 @@ on:
         type: string
       reply_to:
         description: "shop: where buyers' replies go"
+        required: false
+        default: 'info@remohop.com'
+        type: string
+      notify:
+        description: "shop: a copy of every license goes here (the LICENSE_NOTIFY secret wins; '' for none)"
         required: false
         default: 'info@remohop.com'
         type: string
@@ -198,13 +204,14 @@ jobs:
           S_HOOK: ${{ inputs.test && secrets.STRIPE_TEST_WEBHOOK_SECRET || secrets.STRIPE_WEBHOOK_SECRET }}
           S_API: ${{ inputs.test && secrets.STRIPE_TEST_API_KEY || secrets.STRIPE_API_KEY }}
           S_CFTOKEN: ${{ secrets.LICENSE_CF_EMAIL_TOKEN }}
-          S_NOTIFY: ${{ secrets.LICENSE_NOTIFY }}
+          S_NOTIFY: ${{ secrets.LICENSE_NOTIFY || inputs.notify }}
         run: |
           set -euo pipefail
           envfile=""; shopb=""
           if [[ "$MODE" == shop ]]; then
             [[ -n "$S_HOOK" && -n "$S_API" ]] || { echo '::error::Missing the Stripe secrets (STRIPE_WEBHOOK_SECRET / STRIPE_API_KEY, or STRIPE_TEST_* with test)'; exit 78; }
             [[ -n "$S_CFTOKEN" ]] || { echo '::error::Missing LICENSE_CF_EMAIL_TOKEN'; exit 78; }
+            [[ -z "$S_NOTIFY" || "$S_NOTIFY" =~ ^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+$ ]] || { echo '::error::LICENSE_NOTIFY / notify is not an address'; exit 64; }
             # One line per file, NAME=base64(value); the machine writes each to a 0600 file.
             shopb=$(for kv in "webhook-secret=$S_HOOK" "api-key=$S_API" "cf-token=$S_CFTOKEN" "notify=$S_NOTIFY"; do
               printf '%s=%s\n' "${kv%%=*}" "$(printf '%s' "${kv#*=}" | base64 -w0)"; done | base64 -w0)
