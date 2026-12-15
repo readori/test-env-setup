@@ -264,6 +264,14 @@ jobs:
                 echo "shop errors in the last day (masked):"
                 journalctl -u remohop-license-shop --since -1d --no-pager -o cat | grep -E ' (ERROR|WARN) |level=(ERROR|WARN)' | tail -n 10 |
                   sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig' || true
+                # What the shop did with orders (checkouts started, paid orders waiting for team
+                # IDs, licenses issued), so a test purchase can be followed from here. Only the
+                # shop's own message, order ID, counts and the first characters of a license ID.
+                echo "shop orders in the last day:"
+                journalctl -u remohop-license-shop --since -1d --no-pager -o cat |
+                  grep -E 'msg="shop: (checkout started|waiting for the buyer|license issued|could not (issue|sign|send))' | tail -n 15 |
+                  sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(lic_[0-9a-f]{6})[0-9a-f]+/\1…/g; s/ (customer|email|session)=("[^"]*"|[^ ]*)//g' || true
+                echo "files in the licenses directory: $(find /var/lib/remohop-license -maxdepth 1 -name 'ord_*.json' 2>/dev/null | wc -l) bought, $(find /var/lib/remohop-license/pending -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) waiting for team IDs, $(find /var/lib/remohop-license/manual -maxdepth 1 -name '*.json' 2>/dev/null | wc -l) issued by hand"
               fi ;;
             key)
               user_dirs
