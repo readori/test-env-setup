@@ -1,8 +1,8 @@
-# AirTrack Live staging deploy. Public CI repository -> private source readori/AirTrack.
+# AirTrack Live deploy. Public CI repository -> private source readori/AirTrack.
 #
 #   all        : cloudflare, then collector.
-#   cloudflare : build + dry-run -> find or create D1 `airtrack-staging` -> migrations -> deploy Worker
-#                `airtrack-staging` (static site + API + Durable Object) -> live checks. When a check
+#   cloudflare : build + dry-run -> domain ownership check -> find or create D1 `airtrack` -> migrations -> deploy Worker
+#                `airtrack` (static site + API + Durable Object, https://air.readori.com) -> live checks. When a check
 #                fails after a successful deploy, `wrangler rollback` restores the previous version
 #                (D1 is not rolled back; migrations must stay backward compatible).
 #   collector  : build the ADS-B collector image for the VM's architecture -> offline selftest -> rotate
@@ -13,7 +13,8 @@
 #   rollback   : `wrangler rollback` of the Worker to its previous version.
 #   stop       : removes the container `airtrack-collector` (image and volume stay).
 #
-# Staging only: workers.dev address, noindex. Production and a custom domain are the owner's decision.
+# Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
+# when that name already belongs to any other service.
 #
 # Triggers: workflow_dispatch, or a push to main that changes ci-requests/airtrack-deploy.env
 # (MODE=, REF=<40-char SHA>). Never pull_request. The request file is plain text, never executed.
@@ -21,7 +22,7 @@
 # Shared VM rules (same host and SSH route as radio-oracle.yml, youxi-rooms.yml, bookcms-crawler.yml):
 # touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
 # published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
-# the steps that need them; VM host, account id, database id and workers.dev subdomain are masked; tool
+# the steps that need them; VM host, account id, zone id and database id are masked; tool
 # output goes to files and only allow-listed lines are printed; no artifacts.
 name: AirTrack deploy
 
@@ -53,8 +54,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  WORKER_NAME: airtrack-staging
-  D1_NAME: airtrack-staging
+  WORKER_NAME: airtrack
+  D1_NAME: airtrack
+  PUBLIC_DOMAIN: air.readori.com
+  ZONE_NAME: readori.com
   D1_PLACEHOLDER: 00000000-0000-0000-0000-000000000000
   CLOUDFLARED_VERSION: 2026.10.3
   WRANGLER_SEND_METRICS: 'false'
@@ -131,11 +134,12 @@ jobs:
           if [[ "$MODE" == rollback ]]; then exit 0; fi
           pnpm --filter @airtrack/web build > "$RUNNER_TEMP/web.log" 2>&1 || { echo '::error::web build failed'; exit 1; }
           cd apps/worker
-          pnpm exec wrangler deploy --env staging --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
+          pnpm exec wrangler deploy --env production --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
             echo '::error::wrangler dry-run failed'; { grep -oE 'ERR_[A-Z_]+|code: [0-9]+' "$RUNNER_TEMP/dry.log" || true; } | sort -u | head; exit 1; }
           echo 'build=ok dry_run=ok' | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Resolve the account address
+      - name: Check that the domain is free or already ours
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -144,11 +148,24 @@ jobs:
           set -euo pipefail
           [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials.'; exit 78; }
           echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
-          sub="$(curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" | jq -r '.result.subdomain // empty')"
-          [[ "$sub" =~ ^[a-z0-9-]+$ ]] || { echo '::error::No workers.dev subdomain on the account'; exit 1; }
-          echo "::add-mask::$sub"
-          echo "SITE_URL=https://$WORKER_NAME.$sub.workers.dev" >> "$GITHUB_ENV"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"); cf=https://api.cloudflare.com/client/v4
+          curl -sS --max-time 30 "${auth[@]}" "$cf/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains?hostname=$PUBLIC_DOMAIN" > "$RUNNER_TEMP/dom.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/dom.json")" == true ]] || { echo '::error::Could not read Worker domains.'; exit 1; }
+          owner="$(jq -r --arg h "$PUBLIC_DOMAIN" '[.result[] | select(.hostname == $h)][0].service // empty' "$RUNNER_TEMP/dom.json")"
+          if [[ "$owner" == "$WORKER_NAME" ]]; then echo 'domain=ours' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          [[ -z "$owner" ]] || { echo '::error::The domain is attached to another Worker.'; exit 1; }
+          zone="$(curl -sS --max-time 30 "${auth[@]}" "$cf/zones?name=$ZONE_NAME" | jq -r '.result[0].id // empty')"
+          [[ -n "$zone" ]] || { echo '::error::Zone not found.'; exit 1; }
+          echo "::add-mask::$zone"
+          curl -sS --max-time 30 "${auth[@]}" "$cf/zones/$zone/dns_records?name=$PUBLIC_DOMAIN" > "$RUNNER_TEMP/dns.json"
+          if [[ "$(jq -r '.success' "$RUNNER_TEMP/dns.json")" == true ]]; then
+            n="$(jq -r '.result | length' "$RUNNER_TEMP/dns.json")"
+          else
+            # Token without DNS read: public DNS decides (NXDOMAIN = free).
+            [[ "$(curl -sS -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$PUBLIC_DOMAIN&type=A" | jq -r .Status)" == 3 ]] && n=0 || n=1
+          fi
+          [[ "$n" == 0 ]] || { echo '::error::The domain already has a DNS record that is not ours.'; exit 1; }
+          echo 'domain=free' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: D1 (find or create, migrate) and deploy
         if: env.MODE == 'all' || env.MODE == 'cloudflare'
@@ -182,11 +199,11 @@ jobs:
           sed -i "s/$D1_PLACEHOLDER/$id/g" wrangler.jsonc
 
           log="$RUNNER_TEMP/migrate.log"
-          pnpm exec wrangler d1 migrations apply DB --env staging --remote > "$log" 2>&1 || { echo '::error::D1 migrations failed'; errors "$log"; exit 1; }
+          pnpm exec wrangler d1 migrations apply DB --env production --remote > "$log" 2>&1 || { echo '::error::D1 migrations failed'; errors "$log"; exit 1; }
           echo 'migrations=ok' | tee -a "$GITHUB_STEP_SUMMARY"
 
           log="$RUNNER_TEMP/deploy.log"
-          pnpm exec wrangler deploy --env staging --var "APP_VERSION:$SOURCE_SHA" > "$log" 2>&1 || { echo '::error::deploy failed'; errors "$log"; exit 1; }
+          pnpm exec wrangler deploy --env production --var "APP_VERSION:$SOURCE_SHA" > "$log" 2>&1 || { echo '::error::deploy failed'; errors "$log"; exit 1; }
           { grep -E 'Total Upload|Uploaded|Deployed' "$log" || true; } | redact | cut -c1-160
           echo 'deploy=ok' | tee -a "$GITHUB_STEP_SUMMARY"
           echo 'DEPLOYED=yes' >> "$GITHUB_ENV"
@@ -200,7 +217,7 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          pnpm exec wrangler rollback --env staging --yes --message 'requested rollback' > "$RUNNER_TEMP/rb.log" 2>&1 || {
+          pnpm exec wrangler rollback --env production --yes --message 'requested rollback' > "$RUNNER_TEMP/rb.log" 2>&1 || {
             echo '::error::rollback failed'; { grep -oE 'code: [0-9]+' "$RUNNER_TEMP/rb.log" || true; } | sort -u; exit 1; }
           echo 'rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -209,6 +226,9 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
+          SITE_URL="https://$PUBLIC_DOMAIN"
+          # A brand-new custom domain needs a few minutes for DNS and its certificate.
+          for i in $(seq 1 30); do [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL/" || true)" == 200 ]] && break; sleep 10; done
           fail=0
           say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
           code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 "$SITE_URL$1" || echo 000; }
@@ -240,7 +260,7 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          pnpm exec wrangler rollback --env staging --yes --message 'automatic: live checks failed' > "$RUNNER_TEMP/rb.log" 2>&1 \
+          pnpm exec wrangler rollback --env production --yes --message 'automatic: live checks failed' > "$RUNNER_TEMP/rb.log" 2>&1 \
             && echo 'automatic_rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY" \
             || echo 'automatic_rollback=not possible (first deploy, or no previous version)' | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -332,8 +352,8 @@ jobs:
           TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
         run: |
           set -uo pipefail
-          facts='echo "arch=$(uname -m)"; echo "mem_available_mb=$(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo)"; echo "disk_free_gb=$(df -BG --output=avail / | tail -1 | tr -cd 0-9)"; echo "containers_running=$($D ps -q | wc -l)"; echo "collector=$($D inspect -f "{{.State.Status}}" airtrack-collector 2>/dev/null || echo absent)"; '
-          status='echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector 2>/dev/null || echo absent)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector 2>/dev/null || echo absent)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector 2>/dev/null | tr -d " ")"; '
+          facts='echo "arch=$(uname -m)"; echo "mem_available_mb=$(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo)"; echo "disk_free_gb=$(df -BG --output=avail / | tail -1 | tr -cd 0-9)"; echo "containers_running=$($D ps -q | wc -l)"; x=$($D inspect -f "{{.State.Status}}" airtrack-collector 2>/dev/null); echo "collector=${x:-absent}"; '
+          status='if [ -n "$x" ]; then echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"; fi; '
           stop='$D rm -f airtrack-collector >/dev/null 2>&1; echo stopped=airtrack-collector; '
           s="$facts"
           [[ "$MODE" == status ]] && s="$s$status"
@@ -381,7 +401,7 @@ jobs:
           set -euo pipefail
           sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          docker build --platform "linux/$ARCH" --pull -f source/apps/collector/Dockerfile -t "airtrack-collector:$sha" source > "$RUNNER_TEMP/build.log" 2>&1 \
+          docker build --platform "linux/$ARCH" --pull -t "airtrack-collector:$sha" source/apps/collector > "$RUNNER_TEMP/build.log" 2>&1 \
             || { echo '::error::image build failed (log stays on the runner)'; exit 1; }
           docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL --security-opt no-new-privileges \
             "airtrack-collector:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
@@ -401,12 +421,9 @@ jobs:
           echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
           acct="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
           auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
-          sub="$(curl -sS --max-time 30 "${auth[@]}" "$acct/workers/subdomain" | jq -r '.result.subdomain // empty')"
-          [[ "$sub" =~ ^[a-z0-9-]+$ ]] || { echo '::error::No workers.dev subdomain'; exit 1; }
-          echo "::add-mask::$sub"
-          echo "SITE_URL=https://$WORKER_NAME.$sub.workers.dev" >> "$GITHUB_ENV"
+          echo "SITE_URL=https://$PUBLIC_DOMAIN" >> "$GITHUB_ENV"
           token="$(openssl rand -hex 32)"; echo "::add-mask::$token"
-          printf 'API_URL=https://%s.%s.workers.dev\nINGEST_TOKEN=%s\n' "$WORKER_NAME" "$sub" "$token" > "$RUNNER_TEMP/collector.env"
+          printf 'API_URL=https://%s\nINGEST_TOKEN=%s\n' "$PUBLIC_DOMAIN" "$token" > "$RUNNER_TEMP/collector.env"
           jq -n --arg v "$token" '{name:"INGEST_TOKEN", text:$v, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
           curl -sS --max-time 30 -X PUT "${auth[@]}" -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/secret.json" \
             "$acct/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
@@ -448,7 +465,7 @@ jobs:
         run: |
           set -uo pipefail
           since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ok=no; line=''
-          for i in $(seq 1 24); do
+          for i in $(seq 1 36); do
             sleep 15
             line="$(curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/health" | jq -r '"via=\(.data.lastIngestVia) source=\(.data.sourceStatus) last_success=\(.data.lastSuccessAt) http=\(.data.lastHttpStatus) error=\(.data.lastErrorCode) quota_remaining=\(.data.quota.remaining) interval=\(.data.intervalSeconds)"' 2>/dev/null || true)"
             t="$(sed -nE 's/.*last_success=([^ ]+).*/\1/p' <<< "$line")"
@@ -457,6 +474,6 @@ jobs:
           echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
           bash "$RUNNER_TEMP/ssh/vm.sh" 'echo "collector=$($D inspect -f "{{.State.Status}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"' | tee -a "$GITHUB_STEP_SUMMARY"
           curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/aircraft" | jq -r '"aircraft=\(.data.counts.observedAircraft) arrivals=\(.data.counts.inferredArrivals) departures=\(.data.counts.inferredDepartures) stale=\(.meta.stale) demo=\(.meta.isDemo)"' | tee -a "$GITHUB_STEP_SUMMARY"
-          [[ $ok == yes ]] || { echo '::error::no successful push from the collector within 6 minutes'; exit 1; }
+          [[ $ok == yes ]] || { echo '::error::no successful push from the collector within 9 minutes'; exit 1; }
 
       - *cleanup

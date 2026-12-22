@@ -125,7 +125,7 @@ jobs:
             sed -E 's/\x1b\[[0-9;]*m//g' "$log" | grep -E '^ *(Tests|Test Files) +|^ *[0-9]+ (passed|failed|skipped)|^(precision|recall|replay)[ =:]' | cut -c1-160 | tee -a "$GITHUB_STEP_SUMMARY" || true
           }
           image() {
-            docker build -q -f apps/collector/Dockerfile -t airtrack-collector:ci . \
+            docker build -q -t airtrack-collector:ci apps/collector \
               && docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL \
                  --security-opt no-new-privileges airtrack-collector:ci selftest
           }
