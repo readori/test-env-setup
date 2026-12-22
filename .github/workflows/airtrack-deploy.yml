@@ -10,7 +10,9 @@
 #                printed) -> ship over the SSH tunnel -> (re)start container `airtrack-collector` ->
 #                wait until the API reports data pushed by the collector. The previous image is kept.
 #   status     : read-only: live API checks, container state, health and memory.
-#   rollback   : `wrangler rollback` of the Worker to its previous version.
+#
+# To go back: run `cloudflare` with an earlier commit as ref. A manual `wrangler rollback` would also bring back
+# the INGEST_TOKEN of that version (rotating it creates a Worker version) and lock the collector out.
 #   stop       : removes the container `airtrack-collector` (image and volume stay).
 #
 # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
@@ -32,11 +34,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | rollback | stop'
+        description: 'all | cloudflare | collector | status | stop'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, rollback, stop]
+        options: [all, cloudflare, collector, status, stop]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
@@ -88,7 +90,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|rollback|stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -96,7 +98,7 @@ jobs:
   cloudflare:
     name: Cloudflare (${{ needs.request.outputs.mode }})
     needs: request
-    if: contains(fromJSON('["all","cloudflare","status","rollback"]'), needs.request.outputs.mode)
+    if: contains(fromJSON('["all","cloudflare","status"]'), needs.request.outputs.mode)
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -131,7 +133,6 @@ jobs:
           echo "source=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
           corepack enable
           pnpm install --frozen-lockfile --reporter=silent
-          if [[ "$MODE" == rollback ]]; then exit 0; fi
           pnpm --filter @airtrack/web build > "$RUNNER_TEMP/web.log" 2>&1 || { echo '::error::web build failed'; exit 1; }
           cd apps/worker
           pnpm exec wrangler deploy --env production --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
@@ -207,19 +208,6 @@ jobs:
           { grep -E 'Total Upload|Uploaded|Deployed' "$log" || true; } | redact | cut -c1-160
           echo 'deploy=ok' | tee -a "$GITHUB_STEP_SUMMARY"
           echo 'DEPLOYED=yes' >> "$GITHUB_ENV"
-
-      - name: Roll back to the previous version
-        if: env.MODE == 'rollback'
-        shell: bash
-        working-directory: source/apps/worker
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
-        run: |
-          set -euo pipefail
-          pnpm exec wrangler rollback --env production --yes --message 'requested rollback' > "$RUNNER_TEMP/rb.log" 2>&1 || {
-            echo '::error::rollback failed'; { grep -oE 'code: [0-9]+' "$RUNNER_TEMP/rb.log" || true; } | sort -u; exit 1; }
-          echo 'rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Live checks
         id: live
