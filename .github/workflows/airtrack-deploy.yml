@@ -1,0 +1,462 @@
+# AirTrack Live staging deploy. Public CI repository -> private source readori/AirTrack.
+#
+#   all        : cloudflare, then collector.
+#   cloudflare : build + dry-run -> find or create D1 `airtrack-staging` -> migrations -> deploy Worker
+#                `airtrack-staging` (static site + API + Durable Object) -> live checks. When a check
+#                fails after a successful deploy, `wrangler rollback` restores the previous version
+#                (D1 is not rolled back; migrations must stay backward compatible).
+#   collector  : build the ADS-B collector image for the VM's architecture -> offline selftest -> rotate
+#                INGEST_TOKEN (random; set as the Worker secret and given to the container, never
+#                printed) -> ship over the SSH tunnel -> (re)start container `airtrack-collector` ->
+#                wait until the API reports data pushed by the collector. The previous image is kept.
+#   status     : read-only: live API checks, container state, health and memory.
+#   rollback   : `wrangler rollback` of the Worker to its previous version.
+#   stop       : removes the container `airtrack-collector` (image and volume stay).
+#
+# Staging only: workers.dev address, noindex. Production and a custom domain are the owner's decision.
+#
+# Triggers: workflow_dispatch, or a push to main that changes ci-requests/airtrack-deploy.env
+# (MODE=, REF=<40-char SHA>). Never pull_request. The request file is plain text, never executed.
+#
+# Shared VM rules (same host and SSH route as radio-oracle.yml, youxi-rooms.yml, bookcms-crawler.yml):
+# touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
+# published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
+# the steps that need them; VM host, account id, database id and workers.dev subdomain are masked; tool
+# output goes to files and only allow-listed lines are printed; no artifacts.
+name: AirTrack deploy
+
+run-name: AirTrack deploy · ${{ github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', inputs.mode, inputs.ref) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'all | cloudflare | collector | status | rollback | stop'
+        required: true
+        default: status
+        type: choice
+        options: [all, cloudflare, collector, status, rollback, stop]
+      ref:
+        description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
+        required: true
+        default: main
+        type: string
+  push:
+    branches: [main]
+    paths: ['ci-requests/airtrack-deploy.env']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: airtrack-deploy
+  cancel-in-progress: false
+
+env:
+  WORKER_NAME: airtrack-staging
+  D1_NAME: airtrack-staging
+  D1_PLACEHOLDER: 00000000-0000-0000-0000-000000000000
+  CLOUDFLARED_VERSION: 2026.10.3
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  request:
+    name: Request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.r.outputs.mode }}
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - name: Validate request
+        id: r
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_REF: ${{ inputs.ref }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/airtrack-deploy.env
+        run: |
+          set -euo pipefail
+          mode="$INPUT_MODE"; ref="$INPUT_REF"
+          if [[ "$EVENT_NAME" == push ]]; then
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$RUNNER_TEMP/req.env"
+            val() { sed -n "s/^$1=//p" "$RUNNER_TEMP/req.env" | head -n 1 | tr -d '\r'; }
+            mode="$(val MODE)"; ref="$(val REF)"
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
+          fi
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|rollback|stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
+          echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  cloudflare:
+    name: Cloudflare (${{ needs.request.outputs.mode }})
+    needs: request
+    if: contains(fromJSON('["all","cloudflare","status","rollback"]'), needs.request.outputs.mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODE: ${{ needs.request.outputs.mode }}
+    steps:
+      - name: Checkout private source
+        if: env.MODE != 'status'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Node.js 22
+        if: env.MODE != 'status'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install, build and dry-run (no credentials in this step)
+        if: env.MODE != 'status'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --short=12 HEAD)"
+          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+          echo "source=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          corepack enable
+          pnpm install --frozen-lockfile --reporter=silent
+          if [[ "$MODE" == rollback ]]; then exit 0; fi
+          pnpm --filter @airtrack/web build > "$RUNNER_TEMP/web.log" 2>&1 || { echo '::error::web build failed'; exit 1; }
+          cd apps/worker
+          pnpm exec wrangler deploy --env staging --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
+            echo '::error::wrangler dry-run failed'; { grep -oE 'ERR_[A-Z_]+|code: [0-9]+' "$RUNNER_TEMP/dry.log" || true; } | sort -u | head; exit 1; }
+          echo 'build=ok dry_run=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Resolve the account address
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials.'; exit 78; }
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          sub="$(curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/subdomain" | jq -r '.result.subdomain // empty')"
+          [[ "$sub" =~ ^[a-z0-9-]+$ ]] || { echo '::error::No workers.dev subdomain on the account'; exit 1; }
+          echo "::add-mask::$sub"
+          echo "SITE_URL=https://$WORKER_NAME.$sub.workers.dev" >> "$GITHUB_ENV"
+
+      - name: D1 (find or create, migrate) and deploy
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          redact() { sed -E 's/\x1b\[[0-9;]*m//g; s/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
+          errors() { { grep -E '\[ERROR\]|\[code: [0-9]+\]|code: [0-9]+|SQLITE_[A-Z_]+' "$1" || echo 'no error line found'; } | redact | cut -c1-220 | head -20; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          find_db() {
+            curl -sS --max-time 30 "${auth[@]}" "$api/d1/database?name=$D1_NAME&per_page=50" > "$RUNNER_TEMP/d1.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1.json")" == true ]] || { echo '::error::Could not list D1 databases.' >&2; return 1; }
+            jq -r --arg n "$D1_NAME" '[.result[] | select(.name == $n)][0].uuid // empty' "$RUNNER_TEMP/d1.json"
+          }
+          id="$(find_db)"; how=exists
+          if [[ -z "$id" ]]; then
+            curl -sS --max-time 30 -X POST "${auth[@]}" -H 'Content-Type: application/json' --data "{\"name\":\"$D1_NAME\"}" \
+              "$api/d1/database" > "$RUNNER_TEMP/d1c.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1c.json")" == true ]] || { echo '::error::Could not create the D1 database.'; jq -r '.errors[]?.code' "$RUNNER_TEMP/d1c.json" | head -3; exit 1; }
+            id="$(find_db)"; how=created
+          fi
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::Unexpected D1 database id.'; exit 1; }
+          echo "::add-mask::$id"
+          echo "d1=$how" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "$D1_PLACEHOLDER" wrangler.jsonc || { echo '::error::wrangler.jsonc has no D1 placeholder id'; exit 1; }
+          sed -i "s/$D1_PLACEHOLDER/$id/g" wrangler.jsonc
+
+          log="$RUNNER_TEMP/migrate.log"
+          pnpm exec wrangler d1 migrations apply DB --env staging --remote > "$log" 2>&1 || { echo '::error::D1 migrations failed'; errors "$log"; exit 1; }
+          echo 'migrations=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+          log="$RUNNER_TEMP/deploy.log"
+          pnpm exec wrangler deploy --env staging --var "APP_VERSION:$SOURCE_SHA" > "$log" 2>&1 || { echo '::error::deploy failed'; errors "$log"; exit 1; }
+          { grep -E 'Total Upload|Uploaded|Deployed' "$log" || true; } | redact | cut -c1-160
+          echo 'deploy=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'DEPLOYED=yes' >> "$GITHUB_ENV"
+
+      - name: Roll back to the previous version
+        if: env.MODE == 'rollback'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          pnpm exec wrangler rollback --env staging --yes --message 'requested rollback' > "$RUNNER_TEMP/rb.log" 2>&1 || {
+            echo '::error::rollback failed'; { grep -oE 'code: [0-9]+' "$RUNNER_TEMP/rb.log" || true; } | sort -u; exit 1; }
+          echo 'rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Live checks
+        id: live
+        shell: bash
+        run: |
+          set -uo pipefail
+          fail=0
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 "$SITE_URL$1" || echo 000; }
+          for p in / /about/data /api/v1/status /api/v1/airports/LAX/aircraft /api/v1/airports/LAX/summary; do
+            c=000
+            for i in 1 2 3 4 5 6; do c="$(code "$p")"; [[ "$c" == 200 ]] && break; sleep 8; done
+            say "GET $p -> $c"; [[ "$c" == 200 ]] || fail=1
+          done
+          c="$(code /api/v1/nope)"; say "GET unknown api path -> $c"; [[ "$c" == 404 ]] || fail=1
+          c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H 'Content-Type: application/json' --data '{}' "$SITE_URL/api/v1/ingest/LAX" || echo 000)"
+          say "anonymous ingest -> $c"; [[ "$c" == 401 || "$c" == 404 ]] || fail=1
+          code / > /dev/null
+          grep -qi '^x-robots-tag:.*noindex' "$RUNNER_TEMP/head" && say 'noindex=yes' || { say 'noindex=no'; fail=1; }
+          grep -qi '^content-security-policy:' "$RUNNER_TEMP/head" && say 'csp=yes' || { say 'csp=no'; fail=1; }
+          code /api/v1/airports/LAX/health > /dev/null
+          say "$(jq -r '"version=\(.data.version) source=\(.data.sourceStatus) via=\(.data.lastIngestVia) last_success=\(.data.lastSuccessAt)"' "$RUNNER_TEMP/body" 2>/dev/null || echo 'health=unreadable')"
+          if [[ "${DEPLOYED:-no}" == yes ]]; then
+            v=''
+            for i in 1 2 3 4 5 6; do code /api/v1/airports/LAX/health > /dev/null; v="$(jq -r '.data.version // empty' "$RUNNER_TEMP/body" 2>/dev/null)"; [[ "$v" == "$SOURCE_SHA" ]] && break; sleep 10; done
+            [[ "$v" == "$SOURCE_SHA" ]] && say 'serves_this_build=yes' || { say 'serves_this_build=no'; fail=1; }
+          fi
+          [[ $fail == 0 ]] || { echo '::error::live checks failed'; exit 1; }
+
+      - name: Roll back a deploy whose checks failed
+        if: failure() && steps.live.conclusion == 'failure' && env.DEPLOYED == 'yes'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler rollback --env staging --yes --message 'automatic: live checks failed' > "$RUNNER_TEMP/rb.log" 2>&1 \
+            && echo 'automatic_rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY" \
+            || echo 'automatic_rollback=not possible (first deploy, or no previous version)' | tee -a "$GITHUB_STEP_SUMMARY"
+
+  vm:
+    name: VM facts
+    needs: request
+    if: contains(fromJSON('["all","collector","status","stop"]'), needs.request.outputs.mode)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      MODE: ${{ needs.request.outputs.mode }}
+    outputs:
+      arch: ${{ steps.vm.outputs.arch }}
+    steps:
+      - &cloudflared
+        name: Install cloudflared (official release, pinned, checksum)
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64; sum=053b80b0a23031a038fdbf3c073f59f82b8f1f152aa67971d7383ffafc0dbab0 ;;
+            ARM64) arch=arm64; sum=89297ebfb9e8c99c0dc013a1140601453cf3798d8306c5591651f4a3f5210be8 ;;
+            *) echo '::error::unsupported runner architecture'; exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$arch"
+          echo "$sum  $RUNNER_TEMP/cloudflared" | sha256sum --check --quiet -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - &ssh
+        name: SSH helper
+        shell: bash
+        env:
+          KEY: ${{ secrets.ORACLE_SSH_KEY || secrets.ORACLE_API_TOKEN }}
+          HOST: ${{ secrets.ORACLE_SSH_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_SSH_USER }}
+          HOST_KEY: ${{ secrets.ORACLE_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$KEY" && -n "$HOST" && -n "$SSH_USER" ]] || { echo '::error::ORACLE_SSH_* secrets are not set'; exit 78; }
+          echo "::add-mask::$HOST"
+          d="$RUNNER_TEMP/ssh"; mkdir -p "$d"
+          printf '%s\n' "$KEY" > "$d/key"
+          shk=accept-new
+          if [[ -n "${HOST_KEY:-}" ]]; then
+            printf '%s %s\n' "$HOST" "$(printf '%s\n' "$HOST_KEY" | tr -d '\r' | awk 'NF { print $1, $2; exit }')" > "$d/known"; shk=yes
+          else
+            echo '::warning::ORACLE_SSH_HOST_KEY is not set: the VM host key is trusted on first use'
+          fi
+          cat > "$d/config" <<EOF
+          Host vm
+            HostName $HOST
+            User $SSH_USER
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking $shk
+            UserKnownHostsFile $d/known
+            ConnectTimeout 20
+            ServerAliveInterval 15
+            LogLevel ERROR
+            ProxyCommand cloudflared access ssh --hostname %h
+          EOF
+          # vm.sh '<script>': $D is a working docker command on the VM. Only key=value lines are shown.
+          cat > "$d/vm.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          d="$(cd "$(dirname "$0")" && pwd)"
+          pre='set -uo pipefail; D=docker; docker info >/dev/null 2>&1 || D="sudo -n docker"; $D info >/dev/null 2>&1 || { echo docker=unavailable; exit 3; }; '
+          rc=0
+          timeout "${T:-120}" ssh -F "$d/config" vm "$pre$1" > "$d/out" 2> "$d/err" || rc=$?
+          grep -E '^[a-z_]+=[A-Za-z0-9 ._:,()%/-]{0,80}$' "$d/out" || true
+          if [[ $rc -ne 0 ]]; then
+            if grep -q 'Permission denied' "$d/err"; then why=permission-denied
+            elif grep -qiE 'Host key verification failed|IDENTIFICATION HAS CHANGED' "$d/err"; then why=host-key-mismatch
+            elif grep -qiE '530|502|websocket|bad handshake' "$d/err"; then why=tunnel-not-connected
+            elif [[ $rc -eq 124 ]]; then why=timeout; else why="remote-exit-$rc"; fi
+            echo "vm_result=failed ($why)"
+          fi
+          exit "$rc"
+          SH
+
+      - name: Facts, status or stop
+        id: vm
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -uo pipefail
+          facts='echo "arch=$(uname -m)"; echo "mem_available_mb=$(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo)"; echo "disk_free_gb=$(df -BG --output=avail / | tail -1 | tr -cd 0-9)"; echo "containers_running=$($D ps -q | wc -l)"; echo "collector=$($D inspect -f "{{.State.Status}}" airtrack-collector 2>/dev/null || echo absent)"; '
+          status='echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector 2>/dev/null || echo absent)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector 2>/dev/null || echo absent)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector 2>/dev/null | tr -d " ")"; '
+          stop='$D rm -f airtrack-collector >/dev/null 2>&1; echo stopped=airtrack-collector; '
+          s="$facts"
+          [[ "$MODE" == status ]] && s="$s$status"
+          [[ "$MODE" == stop ]] && s="$stop$facts"
+          rc=0; bash "$RUNNER_TEMP/ssh/vm.sh" "$s" > "$RUNNER_TEMP/facts" || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/facts"
+          case "$(sed -n 's/^arch=//p' "$RUNNER_TEMP/facts")" in
+            aarch64|arm64) echo arch=arm64 >> "$GITHUB_OUTPUT" ;;
+            x86_64|amd64) echo arch=amd64 >> "$GITHUB_OUTPUT" ;;
+          esac
+          exit $rc
+
+      - &cleanup
+        name: Remove the SSH material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/collector.env"
+
+  collector:
+    name: Collector (${{ needs.vm.outputs.arch }})
+    needs: [request, cloudflare, vm]
+    if: >-
+      !cancelled() && needs.vm.result == 'success' &&
+      ((needs.request.outputs.mode == 'all' && needs.cloudflare.result == 'success') || needs.request.outputs.mode == 'collector')
+    runs-on: ${{ needs.vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      ARCH: ${{ needs.vm.outputs.arch }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Build the image and run its offline selftest
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -f source/apps/collector/Dockerfile -t "airtrack-collector:$sha" source > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; exit 1; }
+          docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL --security-opt no-new-privileges \
+            "airtrack-collector:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-collector:$sha") / 1048576 )) selftest=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      - name: Rotate INGEST_TOKEN on the Worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          umask 077
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          acct="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          sub="$(curl -sS --max-time 30 "${auth[@]}" "$acct/workers/subdomain" | jq -r '.result.subdomain // empty')"
+          [[ "$sub" =~ ^[a-z0-9-]+$ ]] || { echo '::error::No workers.dev subdomain'; exit 1; }
+          echo "::add-mask::$sub"
+          echo "SITE_URL=https://$WORKER_NAME.$sub.workers.dev" >> "$GITHUB_ENV"
+          token="$(openssl rand -hex 32)"; echo "::add-mask::$token"
+          printf 'API_URL=https://%s.%s.workers.dev\nINGEST_TOKEN=%s\n' "$WORKER_NAME" "$sub" "$token" > "$RUNNER_TEMP/collector.env"
+          jq -n --arg v "$token" '{name:"INGEST_TOKEN", text:$v, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT "${auth[@]}" -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/secret.json" \
+            "$acct/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the Worker secret'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'ingest_token=rotated' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Ship and (re)start the container
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-collector:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/collector.env; echo env=staged' < "$RUNNER_TEMP/collector.env"
+          rm -f "$RUNNER_TEMP/collector.env"
+          vm "S=$SHA"'
+            $D volume inspect airtrack-collector-data >/dev/null 2>&1 || $D volume create airtrack-collector-data >/dev/null
+            P=$($D inspect -f "{{.Config.Image}}" airtrack-collector 2>/dev/null || true)
+            $D rm -f airtrack-collector >/dev/null 2>&1
+            $D run -d --name airtrack-collector --restart unless-stopped --read-only --tmpfs /tmp:size=8m \
+              --cpus 0.2 --memory 128m --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
+              --log-opt max-size=2m --log-opt max-file=2 -v airtrack-collector-data:/data \
+              --env-file ~/airtrack/collector.env "airtrack-collector:$S" >/dev/null; rc=$?
+            rm -f ~/airtrack/collector.env
+            [ $rc -eq 0 ] && echo collector=started || { echo collector=failed; exit 7; }
+            # keep this image and the previous one, remove older airtrack-collector images only
+            $D image ls airtrack-collector --format "airtrack-collector:{{.Tag}}" | grep -vxF -e "airtrack-collector:$S" -e "${P:-none}" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      - name: Wait for data pushed by the collector
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -uo pipefail
+          since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ok=no; line=''
+          for i in $(seq 1 24); do
+            sleep 15
+            line="$(curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/health" | jq -r '"via=\(.data.lastIngestVia) source=\(.data.sourceStatus) last_success=\(.data.lastSuccessAt) http=\(.data.lastHttpStatus) error=\(.data.lastErrorCode) quota_remaining=\(.data.quota.remaining) interval=\(.data.intervalSeconds)"' 2>/dev/null || true)"
+            t="$(sed -nE 's/.*last_success=([^ ]+).*/\1/p' <<< "$line")"
+            [[ "$line" == via=collector* && "$t" > "$since" ]] && { ok=yes; break; }
+          done
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/ssh/vm.sh" 'echo "collector=$($D inspect -f "{{.State.Status}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"' | tee -a "$GITHUB_STEP_SUMMARY"
+          curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/aircraft" | jq -r '"aircraft=\(.data.counts.observedAircraft) arrivals=\(.data.counts.inferredArrivals) departures=\(.data.counts.inferredDepartures) stale=\(.meta.stale) demo=\(.meta.isDemo)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $ok == yes ]] || { echo '::error::no successful push from the collector within 6 minutes'; exit 1; }
+
+      - *cleanup
