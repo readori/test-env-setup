@@ -245,6 +245,7 @@ jobs:
           shot zh-today-night 3 -demo YES -at 2026-12-23T06:40:00Z
           for s in today airport pickup flight search settings widgets; do shot "dark-$s" 3 -demo YES -lang zh -appearance dark -screen "$s"; done
           shot zh-sna-today 3 -demo YES -lang zh -airport SNA -units mi
+          shot zh-pickup-night 3 -demo YES -lang zh -screen pickup -at 2026-12-23T06:40:00Z
           shot dark-sna-today 3 -demo YES -lang en -airport SNA -appearance dark
           shot zh-sna-sky 9 -demo YES -lang zh -airport SNA -screen sky
           shot es-settings 3 -demo YES -lang es -airport SNA -screen settings
