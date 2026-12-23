@@ -260,6 +260,7 @@ jobs:
           shot zh-log 4 -demo YES -lang zh -screen log
           shot es-log 4 -demo YES -lang es -screen log
           shot en-logtext-dark 4 -demo YES -lang en -appearance dark -private YES -screen logtext
+          shot dark-sky-private 9 -demo YES -lang zh -appearance dark -private YES -screen sky
           shot zh-sky-private 9 -demo YES -lang zh -private YES -screen sky
           shot dark-sna-nocargo 3 -demo YES -lang zh -airport SNA -appearance dark -nocargo YES -private YES
           # Once with the real service: does it load, decode and show?
