@@ -231,7 +231,9 @@ jobs:
             sleep "$wait"
             xcrun simctl io "$UDID" screenshot --type=png "$OUT/$name.png" > /dev/null 2>&1
             # A crash leaves nothing running; the picture alone would show an empty home screen.
-            xcrun simctl spawn "$UDID" launchctl list | grep -q "UIKitApplication:$EXPECTED_BUNDLE_ID" || { echo "::error::The app is not running after screen $name."; FAILED=1; }
+            # Read in full first: with pipefail, grep -q closing the pipe early would count as a failure.
+            local running; running="$(xcrun simctl spawn "$UDID" launchctl list)"
+            [[ "$running" == *"UIKitApplication:$EXPECTED_BUNDLE_ID"* ]] || { echo "::error::The app is not running after screen $name."; FAILED=1; }
           }
           FAILED=0
           shot warmup 8 -demo YES
@@ -468,6 +470,9 @@ jobs:
           for b in "$APP" "$WIDGET"; do
             codesign -d --entitlements :- "$b" 2>/dev/null | grep -q "$EXPECTED_BUNDLE_ID.shared" || { echo '::error::The shared keychain group is missing.'; exit 65; }
           done
+          ENT="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
+          [[ "$ENT" == *aps-environment*production* ]] || { echo '::error::The push entitlement is missing or not production.'; exit 65; }
+          [[ "$ENT" == *usernotifications.time-sensitive* ]] || { echo '::error::The time-sensitive entitlement is missing.'; exit 65; }
           if ls "$APP"/demo-*.json > /dev/null 2>&1; then echo '::error::Demo data must not ship.'; exit 65; fi
           rm -rf "$V"
           echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
