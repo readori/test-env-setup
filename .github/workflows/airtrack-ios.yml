@@ -203,6 +203,7 @@ jobs:
           APP="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/AirTrack.app"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" == "$EXPECTED_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
           test -d "$APP/PlugIns/AirTrackWidgets.appex" || { echo '::error::Widget extension is not embedded.'; exit 65; }
+          [[ "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
           echo "APP=$APP" >> "$GITHUB_ENV"
           echo "Simulator build OK · $(du -sh "$APP" | cut -f1) · warnings: $(grep -c ' warning: ' "$RUNNER_TEMP/build.log" || true)"
 
@@ -473,6 +474,9 @@ jobs:
           ENT="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
           [[ "$ENT" == *aps-environment*production* ]] || { echo '::error::The push entitlement is missing or not production.'; exit 65; }
           [[ "$ENT" == *usernotifications.time-sensitive* ]] || { echo '::error::The time-sensitive entitlement is missing.'; exit 65; }
+          for b in "$APP" "$WIDGET"; do
+            [[ "$(plutil -extract UIDeviceFamily json -o - "$b/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
+          done
           if ls "$APP"/demo-*.json > /dev/null 2>&1; then echo '::error::Demo data must not ship.'; exit 65; fi
           rm -rf "$V"
           echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
@@ -493,7 +497,7 @@ jobs:
             st=$?
             set -e
             if [[ "$st" -ne 0 ]] || grep -qiE '^[[:space:]]*[*]{3} Error|ERROR ITMS-' "$LOG"; then
-              MSG="$(grep -iE 'error|ITMS-|bundle version|message' "$LOG" | head -20 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              MSG="$(grep -iE 'error|warning|ITMS-|bundle version|message' "$LOG" | head -20 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
               echo "::error title=altool $action failed::${MSG:-exit $st}"
               exit 1
             fi
