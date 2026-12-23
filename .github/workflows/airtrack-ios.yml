@@ -257,9 +257,16 @@ jobs:
           xcrun simctl ui "$UDID" appearance light; sleep 4
           xcrun simctl io "$UDID" screenshot --type=png "$OUT/follow-back-to-light.png" > /dev/null 2>&1
           cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log.txt" || true
-          shot zh-log 4 -demo YES -lang zh -screen log
-          shot es-log 4 -demo YES -lang es -screen log
-          shot en-logtext-dark 4 -demo YES -lang en -appearance dark -private YES -screen logtext
+          shot zh-private-flight 4 -demo YES -lang zh -private YES -screen private
+          for s in today pickup; do shot "zh-$s-scrolled" 3 -demo YES -lang zh -screen "$s" -scroll 0.2; done
+          shot dark-pickup-scrolled 3 -demo YES -lang zh -appearance dark -screen pickup -scroll 0.2
+          for s in aircraft sources privacy; do shot "zh-settings-$s" 3 -demo YES -lang zh -screen "settings-$s"; done
+          shot es-settings-privacy 3 -demo YES -lang es -appearance dark -screen settings-privacy
+          shot zh-settings-unasked 3 -demo YES -lang zh -screen settings -notifications unasked
+          shot dark-settings-denied 3 -demo YES -lang es -appearance dark -screen settings -notifications denied
+          shot zh-log 4 -demo YES -lang zh -screen settings-log
+          shot es-log 4 -demo YES -lang es -screen settings-log
+          shot en-logtext-dark 4 -demo YES -lang en -appearance dark -private YES -screen settings-logText
           shot dark-sky-private 9 -demo YES -lang zh -appearance dark -private YES -screen sky
           shot zh-sky-private 9 -demo YES -lang zh -private YES -screen sky
           shot dark-sna-nocargo 3 -demo YES -lang zh -airport SNA -appearance dark -nocargo YES -private YES
