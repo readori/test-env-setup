@@ -249,6 +249,9 @@ jobs:
           shot dark-sna-today 3 -demo YES -lang en -airport SNA -appearance dark
           shot zh-sna-sky 9 -demo YES -lang zh -airport SNA -screen sky
           shot es-settings 3 -demo YES -lang es -airport SNA -screen settings
+          shot zh-log 4 -demo YES -lang zh -screen log
+          shot es-log 4 -demo YES -lang es -screen log
+          shot en-logtext-dark 4 -demo YES -lang en -appearance dark -private YES -screen logtext
           shot zh-sky-private 9 -demo YES -lang zh -private YES -screen sky
           shot dark-sna-nocargo 3 -demo YES -lang zh -airport SNA -appearance dark -nocargo YES -private YES
           # Once with the real service: does it load, decode and show?
