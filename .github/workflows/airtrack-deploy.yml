@@ -193,6 +193,31 @@ jobs:
           rm -f "$RUNNER_TEMP/put.json"
           echo 'timetable_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # The team's APNs key, shared with the other apps (owner 2026-12-23). Without it the app reminds locally.
+      - name: Set the push key on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          APNS_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$APNS_KEY" && -n "$APNS_KEY_ID" && -n "$APNS_TEAM_ID" ]] || { echo 'push_key=not configured' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          umask 077
+          for name in APNS_KEY APNS_KEY_ID APNS_TEAM_ID; do
+            name="$name" text="${!name}" jq -n '{name:env.name, text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+              --data @"$RUNNER_TEMP/secret.json" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+            rm -f "$RUNNER_TEMP/secret.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the push key'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+            rm -f "$RUNNER_TEMP/put.json"
+          done
+          echo 'push_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: D1 (find or create, migrate) and deploy
         if: env.MODE == 'all' || env.MODE == 'cloudflare'
         shell: bash
