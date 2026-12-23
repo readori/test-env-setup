@@ -1,0 +1,38 @@
+# AirTrack Live: reads which flights are registered for pushes and how the last pushes went. Read-only.
+# This log is public and the answer says what someone is waiting for, so it is printed encrypted to the
+# RSA public key given as input, and nothing else is printed.
+name: AirTrack push state
+
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: 'RSA public key (PEM, base64 on one line)'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  state:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read
+        shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          KEY: ${{ inputs.key }}
+        run: |
+          set -euo pipefail
+          umask 077; cd "$RUNNER_TEMP"
+          printf '%s' "$KEY" | base64 -d > pub.pem; openssl pkey -pubin -in pub.pem -noout
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack operator token v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          code="$(curl -sS --max-time 30 -o state.json -w '%{http_code}' -H "Authorization: Bearer $token" https://air.readori.com/api/v1/admin/push)"
+          echo "status=$code"; [[ "$code" == 200 ]]
+          openssl rand -hex 32 > pass
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -in state.json -out data.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -in pass -out pass.bin
+          echo "PASS=$(base64 -w0 pass.bin)"; echo "DATA=$(base64 -w0 data.bin)"
+          rm -f state.json pass

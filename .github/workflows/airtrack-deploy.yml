@@ -218,6 +218,29 @@ jobs:
           done
           echo 'push_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Opens /api/v1/admin/* to airtrack-push-state.yml, which derives the same token.
+      - name: Set the operator token on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SEED" ]] || { echo 'operator_token=not configured'; exit 0; }
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack operator token v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          umask 077
+          text="$token" jq -n '{name:"ADMIN_TOKEN", text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+            --data @"$RUNNER_TEMP/secret.json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the operator token'; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'operator_token=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: D1 (find or create, migrate) and deploy
         if: env.MODE == 'all' || env.MODE == 'cloudflare'
         shell: bash
