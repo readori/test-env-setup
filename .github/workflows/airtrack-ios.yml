@@ -284,6 +284,17 @@ jobs:
           shot zh-explain 5 -demo YES -lang zh -screen today -explain 人数
           shot dark-explain 5 -demo YES -lang es -appearance dark -screen today -explain Calculado
           shot zh-airport-scrolled 3 -demo YES -lang zh -screen airport -scroll 0.5
+          # The reminder switched on: without the server, and with notifications turned off.
+          shot zh-pickup-limited 3 -demo YES -lang zh -screen pickup -remind YES
+          shot es-pickup-denied 3 -demo YES -lang es -appearance dark -screen pickup -remind YES -notifications denied
+          shot zh-pickup-unasked 3 -demo YES -lang zh -screen pickup -remind YES -notifications unasked
+          # The largest text the app follows, in the language with the longest words.
+          xcrun simctl ui "$UDID" content_size accessibility-large || echo '::warning::Could not set the text size.'
+          for s in today airport out pickup flight search settings; do shot "es-large-$s" 3 -demo YES -lang es -screen "$s"; done
+          shot es-large-pickup-denied 3 -demo YES -lang es -screen pickup -remind YES -notifications denied
+          shot zh-large-today 3 -demo YES -lang zh -appearance dark -screen today
+          shot es-large-hours 3 -demo YES -lang es -screen today -scroll 0.8
+          xcrun simctl ui "$UDID" content_size large || true
           # The start as it moves, with the real service.
           xcrun simctl terminate "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null 2>&1 || true
           xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/opening.mov" > /dev/null 2>&1 & REC=$!
