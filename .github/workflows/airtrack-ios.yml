@@ -302,12 +302,29 @@ jobs:
           shot zh-today-nocargo 3 -demo YES -lang zh -nocargo YES
           shot zh-airport-seen 3 -demo YES -lang zh -screen airport -private YES -scroll 1
           shot es-airport-seen 3 -demo YES -lang es -appearance dark -screen airport -nocargo YES -scroll 1
+          # The cruise terminal: a morning with ships, the day after from the evening before, and switched off.
+          shot zh-ships-a 3 -demo YES -lang zh -at 2026-12-22T17:10:00Z -scroll 0.2
+          shot zh-ships-b 3 -demo YES -lang zh -at 2026-12-22T17:10:00Z -scroll 0.28
+          shot zh-ships-c 3 -demo YES -lang zh -at 2026-12-22T17:10:00Z -scroll 0.36
+          shot en-ships-a 3 -demo YES -lang en -at 2026-12-22T19:40:00Z -scroll 0.2
+          shot en-ships-b 3 -demo YES -lang en -at 2026-12-22T19:40:00Z -scroll 0.28
+          shot es-ships-dark-a 3 -demo YES -lang es -appearance dark -at 2026-12-22T19:40:00Z -scroll 0.2
+          shot es-ships-dark-b 3 -demo YES -lang es -appearance dark -at 2026-12-22T19:40:00Z -scroll 0.28
+          shot zh-ships-next-a 3 -demo YES -lang zh -at 2026-12-23T04:30:00Z -scroll 0.2
+          shot zh-ships-next-b 3 -demo YES -lang zh -at 2026-12-23T04:30:00Z -scroll 0.28
+          shot zh-ships-off 3 -demo YES -lang zh -noships YES -at 2026-12-22T17:10:00Z -scroll 0.28
+          shot zh-ships-sna 3 -demo YES -lang zh -airport SNA -scroll 1
+          shot zh-ships-explain 5 -demo YES -lang zh -screen today -explain 船名
+          shot es-ships-explain 5 -demo YES -lang es -appearance dark -screen today -explain Barcos
+          shot zh-settings-ships 3 -demo YES -lang zh -screen settings
+          shot en-settings-ships 3 -demo YES -lang en -appearance dark -screen settings
           # The largest text the app follows, in the language with the longest words.
           xcrun simctl ui "$UDID" content_size accessibility-large || echo '::warning::Could not set the text size.'
           for s in today airport out pickup flight search settings; do shot "es-large-$s" 3 -demo YES -lang es -screen "$s"; done
           shot es-large-pickup-denied 3 -demo YES -lang es -screen pickup -remind YES -notifications denied
           shot zh-large-today 3 -demo YES -lang zh -appearance dark -screen today
           shot es-large-hours 3 -demo YES -lang es -screen today -scroll 0.8
+          shot es-large-ships 3 -demo YES -lang es -at 2026-12-22T19:40:00Z -scroll 0.3
           xcrun simctl ui "$UDID" content_size large || true
           # The start as it moves, with the real service.
           xcrun simctl terminate "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null 2>&1 || true
@@ -315,6 +332,8 @@ jobs:
           sleep 3; xcrun simctl launch "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null; sleep 8; kill -INT $REC; wait $REC || true
           # Once with the real service: does it load, decode and show?
           shot live-today 9
+          shot live-ships-a 9 -scroll 0.2
+          shot live-ships-b 9 -scroll 0.3
           rm -f "$OUT/warmup.png"
           echo "Screenshots: $(ls "$OUT" | wc -l | xargs)"
           exit "$FAILED"
