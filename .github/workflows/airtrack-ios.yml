@@ -231,6 +231,8 @@ jobs:
           xcrun simctl install "$UDID" "$APP"
           shot() { # name, wait, launch arguments
             local name="$1" wait="$2"; shift 2
+            # The page of a flight has a map, which has to load first.
+            case " $* " in *" -screen flight "*|*" -screen landed "*|*" -screen route "*|*" -screen leaving "*|*" -screen private "*) wait=$((wait + 5));; esac
             xcrun simctl launch --terminate-running-process "$UDID" "$EXPECTED_BUNDLE_ID" "$@" > /dev/null
             sleep "$wait"
             xcrun simctl io "$UDID" screenshot --type=png "$OUT/$name.png" > /dev/null 2>&1
@@ -288,6 +290,18 @@ jobs:
           shot zh-pickup-limited 3 -demo YES -lang zh -screen pickup -remind YES
           shot es-pickup-denied 3 -demo YES -lang es -appearance dark -screen pickup -remind YES -notifications denied
           shot zh-pickup-unasked 3 -demo YES -lang zh -screen pickup -remind YES -notifications unasked
+          # The map of one flight: down and at its terminal, not tracked yet, about to leave, and over the whole screen.
+          shot zh-flight-landed 3 -demo YES -lang zh -screen landed
+          shot dark-flight-landed 3 -demo YES -lang en -appearance dark -screen landed
+          shot zh-flight-route 3 -demo YES -lang zh -screen route
+          shot es-flight-leaving 3 -demo YES -lang es -screen leaving
+          shot zh-flight-map 4 -demo YES -lang zh -screen flight -map YES
+          shot dark-flight-map 4 -demo YES -lang zh -appearance dark -screen landed -map YES
+          # The numbers that follow the aircraft chosen to be shown.
+          shot zh-today-private 3 -demo YES -lang zh -private YES
+          shot zh-today-nocargo 3 -demo YES -lang zh -nocargo YES
+          shot zh-airport-seen 3 -demo YES -lang zh -screen airport -private YES -scroll 1
+          shot es-airport-seen 3 -demo YES -lang es -appearance dark -screen airport -nocargo YES -scroll 1
           # The largest text the app follows, in the language with the longest words.
           xcrun simctl ui "$UDID" content_size accessibility-large || echo '::warning::Could not set the text size.'
           for s in today airport out pickup flight search settings; do shot "es-large-$s" 3 -demo YES -lang es -screen "$s"; done
