@@ -274,6 +274,12 @@ jobs:
           shot dark-sky-private 9 -demo YES -lang zh -appearance dark -private YES -screen sky
           shot zh-sky-private 9 -demo YES -lang zh -private YES -screen sky
           shot dark-sna-nocargo 3 -demo YES -lang zh -airport SNA -appearance dark -nocargo YES -private YES
+          for l in zh en es; do shot "$l-opening" 5 -demo YES -lang "$l" -screen opening; done
+          shot dark-opening 5 -demo YES -lang zh -appearance dark -screen opening
+          # The start as it moves, with the real service.
+          xcrun simctl terminate "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null 2>&1 || true
+          xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/opening.mov" > /dev/null 2>&1 & REC=$!
+          sleep 3; xcrun simctl launch "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null; sleep 8; kill -INT $REC; wait $REC || true
           # Once with the real service: does it load, decode and show?
           shot live-today 9
           rm -f "$OUT/warmup.png"
