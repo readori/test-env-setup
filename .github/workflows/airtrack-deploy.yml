@@ -16,6 +16,12 @@
 # To go back: run `cloudflare` with an earlier commit as ref. A manual `wrangler rollback` would also bring back
 # the INGEST_TOKEN of that version (rotating it creates a Worker version) and lock the collector out.
 #   stop       : removes the container `airtrack-collector` (image and volume stay).
+#   swimtest   : a private test, shown to nobody: builds the recorder of the FAA traffic flow feed
+#                (apps/swimtest), runs its selftest, ships it, starts the container `airtrack-swimtest` with
+#                the five AIRTRACK_SWIM_* repository secrets and reports counts only. One container, one
+#                consumer. When the connection is refused the container is removed at once, not retried.
+#   swimtest-status : read-only: state, memory, the last counts and the size of the recording.
+#   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
 #
 # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
 # when that name already belongs to any other service.
@@ -36,11 +42,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | stop'
+        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-stop'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, stop]
+        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-stop]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
@@ -92,7 +98,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -335,7 +341,7 @@ jobs:
   vm:
     name: VM facts
     needs: request
-    if: contains(fromJSON('["all","collector","status","stop"]'), needs.request.outputs.mode)
+    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-stop"]'), needs.request.outputs.mode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -563,4 +569,163 @@ jobs:
           curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/aircraft" | jq -r '"aircraft=\(.data.counts.observedAircraft) arrivals=\(.data.counts.inferredArrivals) departures=\(.data.counts.inferredDepartures) stale=\(.meta.stale) demo=\(.meta.isDemo)"' | tee -a "$GITHUB_STEP_SUMMARY"
           [[ $ok == yes ]] || { echo '::error::no successful push from the collector within 9 minutes'; exit 1; }
 
+      - *cleanup
+
+  # A private test of the FAA traffic flow feed: it records and shows nothing. Counts only in this log.
+  swimtest:
+    name: Feed test (${{ needs.request.outputs.mode }})
+    needs: [request, vm]
+    if: startsWith(needs.request.outputs.mode, 'swimtest') && needs.vm.result == 'success'
+    runs-on: ${{ needs.vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      ARCH: ${{ needs.vm.outputs.arch }}
+      MODE: ${{ needs.request.outputs.mode }}
+      # Only key=value lines pass vm.sh, so the counts are reshaped on the VM.
+      REPORT: >-
+        x=$($D inspect -f "{{.State.Status}}" airtrack-swimtest 2>/dev/null || true);
+        echo "swimtest_state=${x:-absent}";
+        if [ -n "$x" ]; then
+        echo "swimtest_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-swimtest)";
+        echo "swimtest_started=$($D inspect -f "{{.State.StartedAt}}" airtrack-swimtest | cut -c1-19)";
+        echo "swimtest_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-swimtest | tr -d " ")";
+        $D logs --tail 400 airtrack-swimtest 2>&1 | grep -E "^connection=" | tail -2 | tr "=" ":" | sed "s/^/swim_log=/";
+        $D logs --tail 400 airtrack-swimtest 2>&1 | grep -E "^documents=" | tail -3 | while read -r l; do
+        echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
+        echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
+        echo "swim_disk_mb=$($D exec airtrack-swimtest du -sm /data/swim 2>/dev/null | cut -f1)";
+        echo "swim_files=$($D exec airtrack-swimtest sh -c "ls /data/swim | wc -l" 2>/dev/null)";
+        fi
+    steps:
+      - name: Checkout private source
+        if: env.MODE == 'swimtest'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Build the image and run its offline selftest
+        if: env.MODE == 'swimtest'
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -t "airtrack-swimtest:$sha" source/apps/swimtest > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; exit 1; }
+          docker run --rm --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+            "airtrack-swimtest:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          grep -qx 'selftest=ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-swimtest:$sha") / 1048576 )) selftest=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # After the build, so that a run without the settings still proves the image.
+      - name: Read the connection settings
+        if: env.MODE == 'swimtest'
+        shell: bash
+        env:
+          SWIM_URL: ${{ secrets.AIRTRACK_SWIM_URL }}
+          SWIM_VPN: ${{ secrets.AIRTRACK_SWIM_VPN }}
+          SWIM_QUEUE: ${{ secrets.AIRTRACK_SWIM_QUEUE }}
+          SWIM_USER: ${{ secrets.AIRTRACK_SWIM_USER }}
+          SWIM_PASSWORD: ${{ secrets.AIRTRACK_SWIM_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=''
+          for n in SWIM_URL SWIM_VPN SWIM_QUEUE SWIM_USER SWIM_PASSWORD; do
+            v="${!n}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+            [[ -n "$v" ]] || missing="$missing AIRTRACK_$n"
+            [[ "$v" != *$'\n'* ]] || { echo "::error::AIRTRACK_$n has more than one line"; exit 78; }
+            printf -v "$n" '%s' "$v"
+          done
+          [[ -z "$missing" ]] || { echo "::error::repository secrets not set:$missing"; exit 78; }
+          # Encrypted transport only.
+          [[ "$SWIM_URL" =~ ^tcps://[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] || { echo '::error::AIRTRACK_SWIM_URL must look like tcps://host:port'; exit 78; }
+          umask 077
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\n' \
+            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" > "$RUNNER_TEMP/swimtest.env"
+          echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      - name: Ship the image
+        if: env.MODE == 'swimtest'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-swimtest:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-swimtest:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+
+      # Started without a restart policy: a refused login must not be repeated against the account.
+      - name: Start the container
+        if: env.MODE == 'swimtest'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/swimtest.env; echo env=staged' < "$RUNNER_TEMP/swimtest.env"
+          rm -f "$RUNNER_TEMP/swimtest.env"
+          T=240 vm "S=$SHA"'
+            $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
+            $D rm -f airtrack-swimtest >/dev/null 2>&1
+            rc=0
+            $D run -d --name airtrack-swimtest --restart no --read-only --tmpfs /tmp:size=16m \
+              --cpus 0.5 --memory 256m --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges \
+              --log-opt max-size=1m --log-opt max-file=2 -v airtrack-swimtest-data:/data \
+              --env-file ~/airtrack/swimtest.env "airtrack-swimtest:$S" >/dev/null || rc=$?
+            rm -f ~/airtrack/swimtest.env
+            [ $rc -eq 0 ] || { echo swimtest=not_started; exit 7; }
+            l=""
+            for i in $(seq 1 24); do
+              sleep 5
+              l=$($D logs airtrack-swimtest 2>&1 | grep -E "^connection=" | tail -1)
+              [ -n "$l" ] && break
+            done
+            echo "swim_log=$(echo "${l:-connection=silent}" | tr "=" ":")"
+            if [ "$l" = "connection=open" ]; then
+              $D update --restart on-failure:5 airtrack-swimtest >/dev/null; echo swimtest=started
+            else
+              $D rm -f airtrack-swimtest >/dev/null 2>&1; echo swimtest=removed; exit 7
+            fi
+            $D image ls airtrack-swimtest --format "airtrack-swimtest:{{.Tag}}" | grep -vxF "airtrack-swimtest:$S" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      - name: Stop
+        if: env.MODE == 'swimtest-stop'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-swimtest >/dev/null 2>&1; echo stopped=airtrack-swimtest' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report (counts only)
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != swimtest ]] || sleep 150
+          T=180 bash "$RUNNER_TEMP/ssh/vm.sh" "$REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the settings file
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/swimtest.env"
       - *cleanup
