@@ -21,6 +21,8 @@
 #                the five AIRTRACK_SWIM_* repository secrets and reports counts only. One container, one
 #                consumer. When the connection is refused the container is removed at once, not retried.
 #   swimtest-status : read-only: state, memory, the last counts and the size of the recording.
+#   swimtest-compare : read-only for the recorder: builds and ships the image of ref and runs its comparison once in a
+#                container of its own (the recording against the landings the site saw). Numbers only.
 #   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
 #
 # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
@@ -42,11 +44,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-stop'
+        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-compare | swimtest-stop'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-stop]
+        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
@@ -98,7 +100,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -341,7 +343,7 @@ jobs:
   vm:
     name: VM facts
     needs: request
-    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-stop"]'), needs.request.outputs.mode)
+    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-compare","swimtest-stop"]'), needs.request.outputs.mode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -598,7 +600,7 @@ jobs:
         fi
     steps:
       - name: Checkout private source
-        if: env.MODE == 'swimtest'
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/AirTrack
@@ -610,7 +612,7 @@ jobs:
           clean: true
 
       - name: Build the image and run its offline selftest
-        if: env.MODE == 'swimtest'
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
         id: build
         shell: bash
         run: |
@@ -655,7 +657,7 @@ jobs:
       - *ssh
 
       - name: Ship the image
-        if: env.MODE == 'swimtest'
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
         shell: bash
         env:
           SHA: ${{ steps.build.outputs.sha }}
@@ -703,6 +705,26 @@ jobs:
               $D rm -f airtrack-swimtest >/dev/null 2>&1; echo swimtest=removed; exit 7
             fi
             $D image ls airtrack-swimtest --format "airtrack-swimtest:{{.Tag}}" | grep -vxF "airtrack-swimtest:$S" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      # A container of its own: the recorder and its connection are left alone. The volume is read-only here.
+      - name: Compare (numbers only)
+        if: env.MODE == 'swimtest-compare'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "S=$SHA"'
+            $D rm -f airtrack-swimcompare >/dev/null 2>&1
+            rc=0
+            $D run --rm --name airtrack-swimcompare --read-only --tmpfs /tmp:size=16m --cpus 0.5 --memory 512m --pids-limit 128 \
+              --cap-drop ALL --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro \
+              --entrypoint java "airtrack-swimtest:$S" -Xmx384m -jar /app/swimtest.jar compare 2>/dev/null || rc=$?
+            echo "compare_exit=$rc"
+            R=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null || true)
+            [ "$R" = "airtrack-swimtest:$S" ] || $D rmi "airtrack-swimtest:$S" >/dev/null 2>&1; echo compare_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Stop
         if: env.MODE == 'swimtest-stop'
