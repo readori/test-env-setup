@@ -6,10 +6,11 @@
 #                fails after a successful deploy, `wrangler rollback` restores the previous version
 #                (D1 is not rolled back; migrations must stay backward compatible).
 #                The optional repository secret AIRTRACK_AERODATABOX_KEY (timetable) is copied to the Worker.
-#   collector  : build the ADS-B collector image for the VM's architecture -> offline selftest -> rotate
-#                INGEST_TOKEN (random; set as the Worker secret and given to the container, never
-#                printed) -> ship over the SSH tunnel -> (re)start container `airtrack-collector` ->
-#                wait until the API reports data pushed by the collector. The previous image is kept.
+#   collector  : build the ADS-B collector image for the VM's architecture -> offline selftest -> ship over
+#                the SSH tunnel -> rotate INGEST_TOKEN (random; set as the Worker secret and given to the
+#                container, never printed) -> (re)start container `airtrack-collector`, or the previous
+#                image when the new one does not start -> wait until the API reports data pushed by the
+#                collector. The previous image is kept.
 #   status     : read-only: live API checks, container state, health and memory.
 #
 # To go back: run `cloudflare` with an earlier commit as ref. A manual `wrangler rollback` would also bring back
@@ -104,6 +105,8 @@ jobs:
     timeout-minutes: 25
     env:
       MODE: ${{ needs.request.outputs.mode }}
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
     steps:
       - name: Checkout private source
         if: env.MODE != 'status'
@@ -124,6 +127,7 @@ jobs:
           node-version: 22
 
       - name: Install, build and dry-run (no credentials in this step)
+        id: src
         if: env.MODE != 'status'
         shell: bash
         working-directory: source
@@ -131,6 +135,8 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse --short=12 HEAD)"
           echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+          # The collector of mode=all is built from this very commit, also when ref is a branch that moves.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "source=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
           corepack enable
           pnpm install --frozen-lockfile --reporter=silent
@@ -145,10 +151,11 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
-          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials.'; exit 78; }
+          # Both as repository secrets: a variable would be printed in the header of every step of this public log.
+          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be repository secrets).'; exit 78; }
           echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
           auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"); cf=https://api.cloudflare.com/client/v4
           curl -sS --max-time 30 "${auth[@]}" "$cf/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains?hostname=$PUBLIC_DOMAIN" > "$RUNNER_TEMP/dom.json"
@@ -176,7 +183,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SCHEDULE_API_KEY: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
         run: |
           set -euo pipefail
@@ -199,7 +206,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           APNS_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
           APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
           APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
@@ -224,7 +231,7 @@ jobs:
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
         run: |
           set -euo pipefail
@@ -247,7 +254,7 @@ jobs:
         working-directory: source/apps/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           redact() { sed -E 's/\x1b\[[0-9;]*m//g; s/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
@@ -319,7 +326,7 @@ jobs:
         working-directory: source/apps/worker
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           pnpm exec wrangler rollback --env production --yes --message 'automatic: live checks failed' > "$RUNNER_TEMP/rb.log" 2>&1 \
             && echo 'automatic_rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY" \
@@ -414,7 +421,7 @@ jobs:
         run: |
           set -uo pipefail
           facts='echo "arch=$(uname -m)"; echo "mem_available_mb=$(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo)"; echo "disk_free_gb=$(df -BG --output=avail / | tail -1 | tr -cd 0-9)"; echo "containers_running=$($D ps -q | wc -l)"; x=$($D inspect -f "{{.State.Status}}" airtrack-collector 2>/dev/null); echo "collector=${x:-absent}"; '
-          status='if [ -n "$x" ]; then echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"; fi; '
+          status='if [ -n "$x" ]; then echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"; echo "collector_image=$($D inspect -f "{{.Config.Image}}" airtrack-collector)"; fi; '
           stop='$D rm -f airtrack-collector >/dev/null 2>&1; echo stopped=airtrack-collector; '
           s="$facts"
           [[ "$MODE" == status ]] && s="$s$status"
@@ -448,7 +455,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/AirTrack
-          ref: ${{ needs.request.outputs.ref }}
+          ref: ${{ needs.cloudflare.outputs.sha || needs.request.outputs.ref }}
           token: ${{ secrets.TARGET_REPO_PAT }}
           path: source
           fetch-depth: 1
@@ -471,11 +478,24 @@ jobs:
       - *cloudflared
       - *ssh
 
+      # Before the token changes: when this fails, the running collector goes on as it is.
+      - name: Ship the image
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-collector:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-collector:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+
       - name: Rotate INGEST_TOKEN on the Worker
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           umask 077
@@ -493,7 +513,7 @@ jobs:
           rm -f "$RUNNER_TEMP/put.json"
           echo 'ingest_token=rotated' | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Ship and (re)start the container
+      - name: (Re)start the container
         shell: bash
         env:
           SHA: ${{ steps.build.outputs.sha }}
@@ -502,17 +522,23 @@ jobs:
         run: |
           set -euo pipefail
           vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
-          docker save "airtrack-collector:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
           vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/collector.env; echo env=staged' < "$RUNNER_TEMP/collector.env"
           rm -f "$RUNNER_TEMP/collector.env"
           vm "S=$SHA"'
             $D volume inspect airtrack-collector-data >/dev/null 2>&1 || $D volume create airtrack-collector-data >/dev/null
             P=$($D inspect -f "{{.Config.Image}}" airtrack-collector 2>/dev/null || true)
-            $D rm -f airtrack-collector >/dev/null 2>&1
-            $D run -d --name airtrack-collector --restart unless-stopped --read-only --tmpfs /tmp:size=8m \
-              --cpus 0.2 --memory 128m --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
-              --log-opt max-size=2m --log-opt max-file=2 -v airtrack-collector-data:/data \
-              --env-file ~/airtrack/collector.env "airtrack-collector:$S" >/dev/null; rc=$?
+            start() {
+              $D rm -f airtrack-collector >/dev/null 2>&1
+              $D run -d --name airtrack-collector --restart unless-stopped --read-only --tmpfs /tmp:size=8m \
+                --cpus 0.2 --memory 128m --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
+                --log-opt max-size=2m --log-opt max-file=2 -v airtrack-collector-data:/data \
+                --env-file ~/airtrack/collector.env "$1" >/dev/null
+            }
+            rc=0; start "airtrack-collector:$S" || rc=$?
+            # The token is the new one by now, so the previous image goes on with it.
+            if [ $rc -ne 0 ] && [ -n "$P" ] && [ "$P" != "airtrack-collector:$S" ]; then
+              start "$P" && echo collector_previous=restarted || echo collector_previous=failed
+            fi
             rm -f ~/airtrack/collector.env
             [ $rc -eq 0 ] && echo collector=started || { echo collector=failed; exit 7; }
             # keep this image and the previous one, remove older airtrack-collector images only

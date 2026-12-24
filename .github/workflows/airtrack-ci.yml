@@ -120,7 +120,19 @@ jobs:
               echo "$name: PASS ($((SECONDS - t))s)" | tee -a "$GITHUB_STEP_SUMMARY"
             else
               echo "$name: FAIL ($((SECONDS - t))s)" | tee -a "$GITHUB_STEP_SUMMARY"; fail=1
-              sed -E 's/\x1b\[[0-9;]*m//g' "$log" | grep -E 'error TS[0-9]+|^ *(FAIL|✘|×) |AssertionError|TimeoutError|\[ERROR\]|ERR_[A-Z_]+|[0-9]+ (failed|passed|problems)|below target' | cut -c1-200 | head -40 || true
+              # Where it failed and what kind of failure, never the text of a test, a message or a value.
+              sed -E 's/\x1b\[[0-9;]*m//g' "$log" | sed -nE \
+                -e 's/^(.*[^ (]+\.[cm]?[jt]sx?)\(([0-9]+),([0-9]+)\): error (TS[0-9]+).*/\1(\2,\3): \4/p' -e t \
+                -e 's/^ *(FAIL|✘|×) +([^ ]+\.[a-z]+).*/\1 \2/p' -e t \
+                -e 's/^ *❯ +([^ ]+\.[a-z]+:[0-9]+:[0-9]+).*/  at \1/p' -e t \
+                -e 's/^ *[0-9]+\) \[[a-z]+\] › ([^ ]+:[0-9]+:[0-9]+).*/failed \1/p' -e t \
+                -e 's/^(\/[^ ]+\.[cm]?[jt]sx?)$/\1/p' -e t \
+                -e 's/^ +([0-9]+):([0-9]+) +error .* ([a-z@][a-z0-9@\/-]+)$/  \1:\2 \3/p' -e t \
+                -e 's/.*(AssertionError|TimeoutError).*/\1/p' -e t \
+                -e 's/.*\[ERROR\].*/[ERROR]/p' -e t \
+                -e 's/.*(ERR_[A-Z_]+).*/\1/p' -e t \
+                -e 's/(^|.*[^0-9])([0-9]+ (failed|passed|problems?)).*/\2/p' -e t \
+                -e '/below target/p' | cut -c1-160 | head -40 || true
             fi
             sed -E 's/\x1b\[[0-9;]*m//g' "$log" | grep -E '^ *(Tests|Test Files) +|^ *[0-9]+ (passed|failed|skipped)|^(precision|recall|replay)[ =:]' | cut -c1-160 | tee -a "$GITHUB_STEP_SUMMARY" || true
           }

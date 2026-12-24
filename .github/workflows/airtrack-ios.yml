@@ -13,7 +13,8 @@
 #
 # Safety rules (public repo, public logs):
 #   - workflow_dispatch only; never pull_request. Third-party actions pinned to commit SHAs.
-#   - private source is never printed: of a failed build only "file:line: error: message" is shown.
+#   - private source is never printed: of a failed build only "file:line: error: message" is shown; of a failed
+#     signing or upload only the tool's error lines, without names, teams, addresses or paths.
 #   - the signed IPA never leaves the runner.
 name: AirTrack iOS CI
 
@@ -174,9 +175,11 @@ jobs:
           BIN="$(find "$DIR" -type f -path '*/bin/xcodegen' -print -quit)"; chmod +x "$BIN"
           cd "$IOS_DIR"; "$BIN" --quiet
           test -d AirTrack.xcodeproj && echo 'Project generated.'
-          # Prints only the location and text of errors, never the source lines around them.
+          # Prints only the location and text of errors, never the source lines around them: a diagnostic
+          # is "path:line:col: error: text" or a tool's own "error: text" at the start of a line, and the
+          # lines of source a compiler shows around it never start like that.
           cat > "$RUNNER_TEMP/errors.sh" <<'SH'
-          grep -E '(error|fatal error): ' "$1" | sed -E "s#^.*/apps/ios/##" | sort -u | head -60 | while IFS= read -r l; do echo "::error::$l"; done
+          grep -E '^(/[^:]+:[0-9]+(:[0-9]+)?: |[A-Za-z0-9_.+-]+: )?(error|fatal error): ' "$1" | sed -E "s#/[^ :']*/apps/ios/##g; s#/Users/[^/ ]+#/Users/<user>#g" | cut -c1-300 | sort -u | head -60 | while IFS= read -r l; do echo "::error::$l"; done
           SH
 
       - name: Test the logic package
@@ -319,6 +322,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # why.sh <log> [pattern]: what a signing or upload tool said went wrong. Only the tool's own error
+          # lines, with people, teams, addresses, ids and paths taken out; the rest of the log is not shown.
+          cat > "$RUNNER_TEMP/why.sh" <<'SH'
+          pat="${2:-^\[!\]|^[[:space:]]*[*][*][*] Error|(ERROR|WARNING) ITMS-|error:}"
+          perl -pe 's/\e\[[0-9;]*m//g' "$1" | grep -iE "$pat" | perl -pe '
+            s#https?://\S+#<url>#g; s#git\@\S+#<url>#g;
+            s/[\w.%+-]+\@[\w.-]+\.[A-Za-z]{2,}/<email>/g;
+            s/((?:Apple|iPhone|Mac|Developer ID|3rd Party Mac Developer) (?:Distribution|Development|Developer|Application|Installer)): [^()]*\([A-Z0-9]{10}\)/$1: <name> (<team>)/g;
+            s/\b(provider|team|user|account|developer|name)(:?\s*)(["\x27])[^"\x27]*\3/$1$2<name>/gi;
+            s/[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}/<id>/g;
+            s/\b[0-9A-Fa-f]{32,}\b/<id>/g;
+            s/\b(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{10}\b/<team>/g;
+            s#/Users/[^/\s]+#/Users/<user>#g;
+          ' | cut -c1-200 | head -12
+          SH
           GH="$RUNNER_TEMP/fastlane-gems"; rm -rf "$GH"; mkdir -p "$GH"
           GEM_HOME="$GH" GEM_PATH="$GH" gem install --no-document fastlane -v "$FASTLANE_VERSION" > /dev/null
           echo "GEM_HOME=$GH" >> "$GITHUB_ENV"; echo "GEM_PATH=$GH" >> "$GITHUB_ENV"; echo "$GH/bin" >> "$GITHUB_PATH"
@@ -406,13 +424,13 @@ jobs:
           echo 'Preflight: shared Distribution identity must already exist in Match...'
           MATCH_READONLY=true fastlane match appstore --app_identifier "$EXPECTED_BUNDLE_ID,$WIDGET_BUNDLE_ID" \
             --readonly true --skip_provisioning_profiles true "${COMMON[@]}" > "$RUNNER_TEMP/match-pre.log" 2>&1 \
-            || { tail -5 "$RUNNER_TEMP/match-pre.log"; echo '::error::Match preflight failed.'; exit 65; }
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match-pre.log" || true; echo '::error::Match preflight failed.'; exit 65; }
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
           security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q 'Apple Distribution\|iPhone Distribution' \
             || { echo '::error::No shared Distribution identity in Match; refusing to create a certificate.'; exit 78; }
           MATCH_READONLY=false fastlane match appstore --app_identifier "$EXPECTED_BUNDLE_ID,$WIDGET_BUNDLE_ID" \
             --readonly false --force --generate_apple_certs false --skip_confirmation true "${COMMON[@]}" > "$RUNNER_TEMP/match-write.log" 2>&1 \
-            || { grep -iE 'error|could not|not found' "$RUNNER_TEMP/match-write.log" | head -10; echo '::error::Match could not write the airtrack profile.'; exit 65; }
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match-write.log" || true; echo '::error::Match could not write the airtrack profile.'; exit 65; }
           echo "App Store profiles for $EXPECTED_BUNDLE_ID and $WIDGET_BUNDLE_ID written to Match: PASS"
 
       # ---- testflight mode ----
@@ -429,7 +447,7 @@ jobs:
             --team_id "$ASC_TEAM_ID" --api_key_path "$ASC_API_KEY_JSON" \
             --keychain_name "$KEYCHAIN_NAME" --keychain_password "$KEYCHAIN_PASSWORD" \
             --shallow_clone true --clone_branch_directly true --readonly true > "$RUNNER_TEMP/match.log" 2>&1 \
-            || { grep -iE 'error|could not|no matching' "$RUNNER_TEMP/match.log" | head -10; echo '::error::Readonly Match failed. First run? Run this workflow once with mode=profile, confirm=WRITE.'; exit 65; }
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match.log" || true; echo '::error::Readonly Match failed. First run? Run this workflow once with mode=profile, confirm=WRITE.'; exit 65; }
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
 
           APP_PROFILE=''; WIDGET_PROFILE=''
@@ -460,7 +478,7 @@ jobs:
           set -e
           LATEST="$(printf '%s\n' "$OUT" | sed -n 's/.*Result: \([0-9][0-9]*\).*/\1/p' | tail -1)"
           if [[ "$st" -ne 0 || -z "$LATEST" ]]; then
-            printf '%s\n' "$OUT" | grep -iE 'could not find app|no app|not found' | head -3 || true
+            printf '%s\n' "$OUT" > "$RUNNER_TEMP/latest.log"; bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/latest.log" '^\[!\]|could not find app|no app|not found' | head -3 || true
             echo '::error::Could not read TestFlight builds. Has the App been created in App Store Connect with bundle ID com.readori.airtrack?'
             exit 1
           fi
@@ -539,7 +557,7 @@ jobs:
             st=$?
             set -e
             if [[ "$st" -ne 0 ]] || grep -qiE '^[[:space:]]*[*]{3} Error|ERROR ITMS-' "$LOG"; then
-              MSG="$(grep -iE 'error|warning|ITMS-|bundle version|message' "$LOG" | head -20 | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              MSG="$(bash "$RUNNER_TEMP/why.sh" "$LOG" '^[[:space:]]*[*][*][*] Error|(ERROR|WARNING) ITMS-|NSLocalized(Description|FailureReason)|bundle version' | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
               echo "::error title=altool $action failed::${MSG:-exit $st}"
               exit 1
             fi
