@@ -13,6 +13,8 @@
 #                server=preview builds the app for the private preview of the next version instead of the public
 #                service: its address and its key (derived here, never printed) are built in, so such a build is
 #                for the internal testers only.
+#                With verify, server=preview adds screenshots of what the preview says today: they show flights,
+#                so they are in the encrypted artifact only, and the key is taken out of the build log first.
 #
 # Safety rules (public repo, public logs):
 #   - workflow_dispatch only; never pull_request. Third-party actions pinned to commit SHAs.
@@ -58,7 +60,7 @@ on:
         default: ''
         type: string
       server:
-        description: 'testflight only: the service the build talks to. preview = the private preview, for internal testers.'
+        description: 'The service the build talks to. preview = the private preview, for internal testers.'
         required: false
         default: production
         type: choice
@@ -206,15 +208,27 @@ jobs:
       - name: Build for iOS Simulator (no signing)
         if: ${{ inputs.mode == 'verify' }}
         shell: bash
+        env:
+          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
         run: |
           set -euo pipefail
           cd "$IOS_DIR"
+          WHERE=(); PREVIEW_KEY=''
+          if [[ "$SERVER" == preview ]]; then
+            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
+            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+            echo "::add-mask::$PREVIEW_KEY"
+            WHERE=(AIRTRACK_SERVER="https://$PREVIEW_DOMAIN" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
+          fi
+          BUILT=0
           xcodebuild build -project AirTrack.xcodeproj -scheme AirTrack -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/dd" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO COMPILER_INDEX_STORE_ENABLE=NO \
             MARKETING_VERSION="$VERSION_INPUT" CURRENT_PROJECT_VERSION="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}" \
-            CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/build.log" 2>&1 \
-            || { bash "$RUNNER_TEMP/errors.sh" "$RUNNER_TEMP/build.log"; echo '::error::Simulator build failed.'; exit 1; }
+            CODE_SIGNING_ALLOWED=NO ${WHERE[@]+"${WHERE[@]}"} > "$RUNNER_TEMP/build.log" 2>&1 || BUILT=1
+          # The log goes into the artifact: without the key.
+          [[ -z "$PREVIEW_KEY" ]] || sed -i '' "s/$PREVIEW_KEY/<key>/g" "$RUNNER_TEMP/build.log"
+          [[ $BUILT == 0 ]] || { bash "$RUNNER_TEMP/errors.sh" "$RUNNER_TEMP/build.log"; echo '::error::Simulator build failed.'; exit 1; }
           APP="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/AirTrack.app"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" == "$EXPECTED_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
           test -d "$APP/PlugIns/AirTrackWidgets.appex" || { echo '::error::Widget extension is not embedded.'; exit 65; }
@@ -363,6 +377,30 @@ jobs:
           shot live-today 9
           shot live-ships-a 9 -tab ships
           shot live-ships-b 9 -tab ships -scroll 1
+          if [[ "$SERVER" == preview ]]; then
+            # What the preview says today, of every airport and of the pages that are new.
+            for a in LAX BUR LGB SNA ONT; do
+              shot "preview-$a-today" 9 -live YES -airport "$a"
+              shot "preview-$a-today-scrolled" 9 -live YES -airport "$a" -scroll 0.3
+              shot "preview-$a-today-end" 9 -live YES -airport "$a" -scroll 1
+            done
+            for a in LAX BUR; do
+              for s in hour leaving-hour out airport flight estimated landed leaving sky; do shot "preview-$a-$s" 12 -live YES -airport "$a" -screen "$s"; done
+              shot "preview-$a-hour-scrolled" 10 -live YES -airport "$a" -screen hour -scroll 0.5
+            done
+            shot preview-LAX-today-pro 9 -live YES -pro YES
+            shot preview-LAX-today-pro-scrolled 9 -live YES -pro YES -scroll 0.3
+            shot preview-LAX-out-pro 10 -live YES -pro YES -screen out
+            for l in zh en es; do shot "preview-$l-outlook" 12 -live YES -lang "$l" -screen outlook; shot "preview-$l-outlook-scrolled" 12 -live YES -lang "$l" -screen outlook -scroll 0.5; done
+            shot preview-dark-outlook 12 -live YES -appearance dark -airport SNA -screen outlook
+            shot preview-ONT-outlook-end 12 -live YES -airport ONT -screen outlook -scroll 1
+            for l in zh en es; do shot "preview-$l-paywall" 10 -live YES -lang "$l" -screen paywall; shot "preview-$l-settings-pro" 9 -live YES -lang "$l" -screen settings-pro; done
+            shot preview-settings-sources 9 -live YES -airport BUR -screen settings-sources
+            shot preview-search 9 -live YES -airport SNA -screen search
+            shot preview-en-BUR-today 9 -live YES -lang en -airport BUR
+            shot preview-es-ONT-today 9 -live YES -lang es -appearance dark -airport ONT
+            cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log-preview.txt" || true
+          fi
           rm -f "$OUT/warmup.png"
           echo "Screenshots: $(ls "$OUT" | wc -l | xargs)"
           exit "$FAILED"
