@@ -401,7 +401,7 @@ jobs:
   android-play-check:
     permissions: { contents: read }
     if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\",\"firebase-probe\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && contains(fromJSON('[\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) }}"
-    name: Play ${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }}
+    name: CloudMail Android Play API
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
