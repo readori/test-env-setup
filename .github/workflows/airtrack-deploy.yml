@@ -24,7 +24,8 @@
 #   swimtest-compare : read-only for the recorder: builds and ships the image of ref and runs its comparison once in a
 #                container of its own (the recording against the landings the site saw). Numbers only.
 #   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
-#   swimtest-sample : read-only: the recorded messages of about one flight in twenty-five, for writing the
+#   swimtest-sample : read-only: the recorded messages of about one flight in twenty-five and of the flights
+#                that were cancelled or diverted, for writing the
 #                reader against real messages. They leave the job only as an artifact encrypted to the public
 #                key given as artifact_key; nothing of them is printed. The one artifact this workflow makes.
 #
@@ -758,8 +759,10 @@ jobs:
           remote=$(cat <<'REMOTE'
           I=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null) || { echo sample=no_recorder; exit 7; }
           $D run --rm --read-only --network none --cpus 0.5 --memory 256m --pids-limit 64 --cap-drop ALL \
-            --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro --entrypoint sh "$I" -c \
-            'zcat /data/swim/*.jsonl.gz 2>/dev/null | grep -E "flightRef=.{1,2}[0-9]*7[0-3][^0-9]" | gzip -9 | base64' | sed "s/^/B64 /"
+            --security-opt no-new-privileges --tmpfs /tmp:size=8m -v airtrack-swimtest-data:/data:ro --entrypoint sh "$I" -c \
+            'all() { zcat /data/swim/*.jsonl.gz 2>/dev/null; };
+             all | grep -E "msgType=.{1,2}flightPlanCancellation|iversionCancelData|diversionIndicator>(AIRBORN|GROUND)" | grep -oE "flightRef=.{1,2}[0-9]+" | sort -u | head -400 > /tmp/refs;
+             { all | grep -E "flightRef=.{1,2}[0-9]*7[0-3][^0-9]"; all | grep -v "msgType=.{1,2}FlightSectors" | grep -F -f /tmp/refs; } | gzip -9 | base64' | sed "s/^/B64 /"
           echo sample=sent
           REMOTE
           )
