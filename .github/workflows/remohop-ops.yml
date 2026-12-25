@@ -17,7 +17,7 @@ on:
           - license
           - tag
       ref:
-        description: "desktop-app: Source repository commit SHA (or branch) | license: readori/remohop-teams branch, tag or SHA to build (key, panel) (blank = desktop-app none, must be given, license main)"
+        description: "desktop-app: Source repository commit SHA (or branch) | license: readori/remohop-teams branch, tag or SHA to build (key, panel, shop, upgrade) (blank = desktop-app none, must be given, license main)"
         required: false
         type: string
         default: ""
@@ -121,7 +121,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'desktop-app' && (inputs.ref == '')) || (inputs.task == 'xunine' && (!contains(fromJSON('[\"probe\",\"upgrade\",\"check\",\"panel-env\",\"ws-bridge\",\"ws-check\",\"ws-rollback\"]'), (inputs.mode == 'default' && 'probe' || inputs.mode)))) || (inputs.task == 'license' && (!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)))) || (inputs.task == 'tag' && (inputs.tag == '' || inputs.sha == '' || inputs.confirm == '')) }}"
+    if: "${{ (inputs.task == 'desktop-app' && (inputs.ref == '')) || (inputs.task == 'xunine' && (!contains(fromJSON('[\"probe\",\"upgrade\",\"check\",\"panel-env\",\"ws-bridge\",\"ws-check\",\"ws-rollback\"]'), (inputs.mode == 'default' && 'probe' || inputs.mode)))) || (inputs.task == 'license' && (!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)))) || (inputs.task == 'tag' && (inputs.tag == '' || inputs.sha == '' || inputs.confirm == '')) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -1051,9 +1051,24 @@ jobs:
   #           from `ref`, the secret files in /etc/remohop-license/shop (remohop-license 0600) and the
   #           sandboxed unit remohop-license-shop. `price` is the Stripe price ID, `from` the sender;
   #           `test` uses Stripe's test mode and the STRIPE_TEST_* secrets. Then the checks.
+  #   upgrade: a new version of the program and nothing else. Builds remohop-teams from `ref`, puts
+  #           it in place of the installed one (kept as remohop-teams.bak) and restarts the units
+  #           that were running. Unit files, their flags and the secret files are not touched, and
+  #           no secret is read: what the shop was started with (its prices, the portal link) stays.
+  #           Use it for a shop that sells: mode shop writes the unit anew from this file's inputs
+  #           and drops every flag it does not know. Before anything is replaced, a restart must be
+  #           going to start each unit with the arguments it runs with now, the new version must
+  #           know every flag in use, and it is started once as the shop runs (same user, same
+  #           arguments) on a spare loopback port and an empty directory, where it must answer.
+  #           After the restart each unit must be active, answer /healthz, stay up and run with the
+  #           very arguments it had, and the shop's /manage must answer as before. If not, the
+  #           previous binary is put back, the units are restarted and the run fails.
+  #           (With task xunine the mode of the same name is another thing: it upgrades the
+  #           rendezvous server.)
   #   check : the checks only: unit state, key and directory modes, healthz, a request without an
-  #           Access token refused (403), loopback-only listener; and from outside, whether
-  #           https://HOST answers with the Cloudflare Access login.
+  #           Access token refused (403), loopback-only listener, the names of the flags each unit
+  #           runs with and where the shop's /manage leads; and from outside, whether https://HOST
+  #           answers with the Cloudflare Access login.
   #
   # The Cloudflare side is the owner's (docs/SELLING.md in remohop-teams): HOST added to the Access
   # application of panel.remohop.com (same policy, so the same AUD tag), and a public hostname HOST
@@ -1069,10 +1084,11 @@ jobs:
   # CloudMail mailbox info@remohop.com, so every license sold shows up there).
   #
   # Public log: no source, keys, env file contents, emails or AUD tags. Only versions, SHA-256 of the
-  # binary, the public key, unit states, modes and check results.
+  # binary, the public key, unit states, modes and check results. Of a unit's arguments it shows the
+  # names of the flags, never a value.
 
   license:
-    if: "${{ inputs.task == 'license' && !(!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\"]'), (inputs.mode == 'default' && 'check' || inputs.mode))) }}"
+    if: "${{ inputs.task == 'license' && !(!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\"]'), (inputs.mode == 'default' && 'check' || inputs.mode))) }}"
     permissions: { contents: read }
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -1198,7 +1214,38 @@ jobs:
             echo "healthz: $(curl -s --max-time 5 http://127.0.0.1:$PORT/healthz || echo 'no answer')"
             echo "without an Access token: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -H "Host: $PUBHOST" http://127.0.0.1:$PORT/ || true)"
             echo "listeners on $PORT: $(ss -ltnH "sport = :$PORT" | awk '{print $4}' | sort -u | tr '\n' ' ')"
+            echo "flags of $UNIT (names only): $(flagnames $UNIT)"
+            echo "running from $BIN: $(running)"
           }
+          # The log is public: of what a unit runs with it shows the names of the flags, no value.
+          flagnames() {
+            local pid; pid=$(systemctl show -p MainPID --value "$1" 2>/dev/null || true)
+            [[ "${pid:-0}" != 0 && -r /proc/$pid/cmdline ]] || { echo "(not running)"; return 0; }
+            tr '\0' '\n' < /proc/$pid/cmdline | sed -nE 's/^--?([a-z][a-z0-9-]*)(=.*)?$/\1/p' | sort | tr '\n' ' '
+          }
+          # The units with a process started from $BIN; "old file" marks one that was started
+          # before the file was replaced and so still runs the version before.
+          running() {
+            local p exe
+            for p in $(pgrep -x remohop-teams || true); do
+              exe=$(readlink /proc/$p/exe 2>/dev/null || true)
+              case "$exe" in
+                "$BIN") echo "$(ps -o unit= -p $p | tr -d ' ')" ;;
+                "$BIN (deleted)") echo "$(ps -o unit= -p $p | tr -d ' ')[old file]" ;;
+              esac
+            done | sort -u | tr '\n' ' '
+          }
+          # Where the shop's /manage sends a subscriber: Stripe's customer portal when the shop
+          # has its link. manageraw is for comparing; the log gets the status and the host.
+          manageraw() { curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 5 "http://127.0.0.1:$1/manage" || true; }
+          manageshow() {
+            local re='^https?://([^/:?#]+)'
+            if [[ "${1#* }" =~ $re ]]; then echo "${1%% *}, to ${BASH_REMATCH[1]}"; else echo "${1%% *}, no redirect"; fi
+          }
+          # For lines of a unit's log: addresses and anything shaped like a Stripe key or secret
+          # are masked, and only the lines that say what went wrong are taken.
+          mask() { sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig'; }
+          wrong() { grep -E '^remohop: |flag provided but not defined|level=(ERROR|WARN)| (ERROR|WARN) |^(panic|fatal error):' | tail -n "${1:-8}" | mask || true; }
           install_bin() {
             [[ -f /tmp/remohop-teams.new ]] || { echo "no new binary"; exit 1; }
             [[ -f $BIN ]] && cp -p $BIN $BIN.bak
@@ -1217,6 +1264,8 @@ jobs:
             echo "checkout without users: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 -X POST -d 'users=0' http://127.0.0.1:8650/checkout || true)"
             echo "bind page without a token: $(curl -s -o /dev/null -w '%{http_code}' --max-time 5 http://127.0.0.1:8650/bind || true)"
             echo "listeners on 8650: $(ss -ltnH 'sport = :8650' | awk '{print $4}' | sort -u | tr '\n' ' ')"
+            echo "flags of remohop-license-shop (names only): $(flagnames remohop-license-shop)"
+            echo "/manage: $(manageshow "$(manageraw 8650)")"
           }
           case "$MODE" in
             check)
@@ -1226,8 +1275,7 @@ jobs:
                 # The shop's recent errors, for a failed checkout or mail. The log is public:
                 # addresses and anything shaped like a Stripe key or secret are masked.
                 echo "shop errors in the last day (masked):"
-                journalctl -u remohop-license-shop --since -1d --no-pager -o cat | grep -E ' (ERROR|WARN) |level=(ERROR|WARN)' | tail -n 10 |
-                  sed -E 's/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/<address>/g; s/(sk|rk|pk)_(test|live)_[A-Za-z0-9]+/<key>/g; s/whsec_[A-Za-z0-9]+/<secret>/g; s/(token|Bearer)[^ ]*/\1 <masked>/Ig' || true
+                journalctl -u remohop-license-shop --since -1d --no-pager -o cat | grep -E ' (ERROR|WARN) |level=(ERROR|WARN)' | tail -n 10 | mask || true
               fi ;;
             key)
               user_dirs
@@ -1346,6 +1394,131 @@ jobs:
               shopchecks
               systemctl is-active -q remohop-license-shop || { echo "the shop is not active; its last log lines:"; journalctl -u remohop-license-shop -n 15 --no-pager -o cat | grep -viE 'secret|password|api.key|token' ; exit 1; }
               ;;
+            upgrade)
+              NEW=/tmp/remohop-teams.new; TRY=$BIN.new; SHOP=remohop-license-shop
+              [[ -f $NEW ]] || { echo "no new binary"; exit 1; }
+              [[ -x $BIN ]] || { echo "no $BIN here: nothing to upgrade (modes panel and shop install it)"; rm -f $NEW; exit 1; }
+              # Beside the installed one, where the machine surely runs programs (a /tmp may not).
+              install -m 0755 -o root -g root $NEW $TRY; rm -f $NEW
+              RD=$(mktemp -d); TD=$(mktemp -d /tmp/remohop-license-trial.XXXXXX); chown $U:$U $TD; chmod 700 $TD
+              trap 'rm -rf "$RD" "$TD"; rm -f "$TRY"' EXIT
+              oldv=$($BIN version 2>/dev/null | head -1 || true); newv=$($TRY version | head -1)
+              echo "installed: ${oldv:-unknown}; to install: $newv"
+              if cmp -s $TRY $BIN; then
+                echo "that very binary is installed already: nothing replaced, nothing restarted"
+                checks; systemctl cat $SHOP >/dev/null 2>&1 && shopchecks; exit 0
+              fi
+              units=()
+              for u in $UNIT $SHOP; do
+                systemctl cat $u >/dev/null 2>&1 || continue
+                if [[ "$(systemctl is-active $u 2>/dev/null || true)" == active ]]; then units+=($u)
+                else echo "unit $u is not active: left as it is (it would start with the new binary)"; fi
+              done
+              [[ ${#units[@]} -gt 0 ]] || { echo "neither unit runs: nothing replaced"; exit 1; }
+              port() { [[ $1 == $SHOP ]] && echo 8650 || echo $PORT; }
+              for u in "${units[@]}"; do
+                pid=$(systemctl show -p MainPID --value $u)
+                cat /proc/$pid/cmdline > $RD/$u.args
+                # The arguments are compared joined by spaces, as systemctl shows a unit's.
+                now=$(tr '\0' ' ' < $RD/$u.args); now=${now% }
+                [[ "$(systemctl show -p ExecStart --value $u | sed -E 's/^\{ path=[^;]* ; argv\[\]=//; s/ ; ignore_errors=.*$//')" == "$now" ]] || {
+                  echo "unit $u: a restart would not start it with the arguments it runs with now (the unit was changed after it started, or it takes them from variables). Nothing replaced: settle that first."; exit 1; }
+                names=$(flagnames $u)
+                echo "unit $u, before: active; flags (names only): $names"
+                sub=${u#remohop-license-}
+                have=$($TRY license $sub -h 2>&1 || true); bad=""
+                for f in $names; do grep -qE "^  -$f( |\$)" <<<"$have" || bad+=" --$f"; done
+                [[ -z "$bad" ]] || { echo "the new version's \"license $sub\" does not know$bad. Nothing replaced."; exit 1; }
+              done
+              mbefore=""
+              if [[ " ${units[*]} " == *" $SHOP "* ]]; then
+                mbefore=$(manageraw 8650)
+                echo "/manage, before: $(manageshow "$mbefore")"
+                # The new version, started once as the shop runs now (same user, same arguments), but
+                # on a spare loopback port and an empty directory of its own. There it has no license
+                # to send a reminder about, writes nothing to the real directory, and nothing reaches
+                # it but the two requests below. (A second shop on the real directory could send a
+                # reminder twice: a shop sends what is due when it starts.)
+                mapfile -d '' -t args < $RD/$SHOP.args
+                tp=""; for p in 8651 8652 8653 8654 8655; do [[ -z "$(ss -ltnH "sport = :$p")" ]] && { tp=$p; break; }; done
+                [[ -n "$tp" ]] || { echo "no spare port for the trial start. Nothing replaced."; exit 1; }
+                trial=($TRY); skip=""; dirs=0
+                for a in "${args[@]:1}"; do
+                  if [[ -n "$skip" ]]; then skip=""; continue; fi
+                  case "$a" in
+                    -dir|--dir) trial+=(--dir "$TD"); skip=1; dirs=$((dirs+1)) ;;
+                    -dir=*|--dir=*) trial+=(--dir "$TD"); dirs=$((dirs+1)) ;;
+                    -listen|--listen) skip=1 ;;
+                    -listen=*|--listen=*) ;;
+                    *) trial+=("$a") ;;
+                  esac
+                done
+                [[ $dirs == 1 ]] || { echo "the shop's arguments do not name its directory once. Nothing replaced."; exit 1; }
+                trial+=(--listen "127.0.0.1:$tp")
+                sudo -n -u $U -- timeout 60 "${trial[@]}" > $RD/trial.log 2>&1 < /dev/null &
+                tjob=$!; up=""
+                for i in $(seq 1 30); do
+                  [[ "$(curl -s --max-time 2 http://127.0.0.1:$tp/healthz || true)" == ok ]] && { up=1; break; }
+                  kill -0 $tjob 2>/dev/null || break
+                  sleep 0.5
+                done
+                mtrial=$(manageraw $tp)
+                # Stop it: the process that listens on the trial's port, if it is the new binary.
+                tpid=$(ss -ltnpH "sport = :$tp" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2 || true)
+                [[ -n "$tpid" && "$(readlink /proc/$tpid/exe 2>/dev/null || true)" == "$TRY" ]] && kill $tpid || true
+                wait || true
+                if [[ -z "$up" || "$mtrial" != "$mbefore" ]]; then
+                  echo "the new version, started with the shop's arguments on a spare port and an empty directory: $([[ -n "$up" ]] && echo "it answers /healthz, but /manage: $(manageshow "$mtrial")" || echo "no answer on /healthz"). Nothing replaced. What it said (masked):"
+                  wrong < $RD/trial.log
+                  exit 1
+                fi
+                echo "the new version, started with the shop's arguments on a spare port and an empty directory: /healthz ok; /manage: $(manageshow "$mtrial"), as the running shop"
+              fi
+              # Up as before: each unit active and answering, still the same process a moment later
+              # (systemd starts a program that stops again, so "active" alone says little), with the
+              # very arguments it had, and /manage answering as it did.
+              up_as_before() {
+                local u pid i ok; declare -A first
+                for u in "${units[@]}"; do
+                  ok=""
+                  for i in $(seq 1 20); do
+                    [[ "$(systemctl is-active $u 2>/dev/null || true)" == active && "$(curl -s --max-time 2 http://127.0.0.1:$(port $u)/healthz || true)" == ok ]] && { ok=1; break; }
+                    sleep 0.5
+                  done
+                  [[ -n "$ok" ]] || { echo "unit $u: not active and answering /healthz within 10 s"; return 1; }
+                  first[$u]=$(systemctl show -p MainPID --value $u)
+                done
+                sleep 5
+                for u in "${units[@]}"; do
+                  pid=$(systemctl show -p MainPID --value $u)
+                  [[ "$pid" != 0 && "$pid" == "${first[$u]}" && "$(systemctl is-active $u 2>/dev/null || true)" == active ]] || { echo "unit $u: it does not stay up"; return 1; }
+                  # Through a pipe: a file in /proc says its size is 0, and cmp would call the two
+                  # different by size alone.
+                  cat /proc/$pid/cmdline | cmp -s - $RD/$u.args || { echo "unit $u: it runs with other arguments than before"; return 1; }
+                  [[ "$(curl -s --max-time 2 http://127.0.0.1:$(port $u)/healthz || true)" == ok ]] || { echo "unit $u: /healthz stopped answering"; return 1; }
+                done
+                [[ -z "$mbefore" || "$(manageraw 8650)" == "$mbefore" ]] || { echo "/manage answers otherwise than before: $(manageshow "$(manageraw 8650)")"; return 1; }
+              }
+              restart() { local u; for u in "${units[@]}"; do systemctl restart $u || true; done; }
+              t0=$(date '+%Y-%m-%d %H:%M:%S')
+              cp -p $BIN $BIN.bak
+              mv -f $TRY $BIN
+              restart
+              if ! up_as_before; then
+                echo "the new version did not come up as before. What the units said since (masked):"
+                for u in "${units[@]}"; do journalctl -u $u --since "$t0" --no-pager -o cat | wrong; done
+                cp -p $BIN.bak $TRY; mv -f $TRY $BIN
+                restart
+                if up_as_before; then echo "the previous version is back and runs as before: $($BIN version | head -1)"
+                else echo "::error::the previous binary is back in place, but the units are not up as before: look at the machine"; fi
+                checks; systemctl cat $SHOP >/dev/null 2>&1 && shopchecks || true
+                exit 1
+              fi
+              echo "upgraded: ${oldv:-unknown} -> $($BIN version | head -1); the previous binary is kept as $BIN.bak"
+              for u in "${units[@]}"; do echo "unit $u, after: active, with the arguments from before; flags (names only): $(flagnames $u)"; done
+              [[ -z "$mbefore" ]] || echo "/manage, after: $(manageshow "$(manageraw 8650)")"
+              checks; systemctl cat $SHOP >/dev/null 2>&1 && shopchecks || true
+              ;;
           esac
           REMOTE
 
@@ -1353,7 +1526,7 @@ jobs:
         if: "${{ (inputs.mode == 'default' && 'check' || inputs.mode) != 'key' }}"
         run: |
           set -uo pipefail
-          if [[ "$MODE" == shop || "$MODE" == check ]]; then
+          if [[ "$MODE" == shop || "$MODE" == check || "$MODE" == upgrade ]]; then
             echo "https://$SHOPHOST/healthz: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SHOPHOST/healthz" || true) (200: the shop answers; 530/502/404: no tunnel route yet)"
           fi
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$PUBHOST/" || true)
