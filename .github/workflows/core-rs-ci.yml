@@ -1,0 +1,560 @@
+# Rust core + Apple shell CI for a private source repository.
+#
+# Public CI repository -> private source repository. The source repository
+# name is NOT written here: it comes from the secret CORE_RS_SOURCE
+# ("owner/name"), so it is masked in every log. Words listed in the secret
+# CORE_RS_MASK (space separated, e.g. the project's crate prefix in its
+# spellings) are masked in every job as well (step "Mask names").
+#
+# Suites (request file SUITE=, or the workflow_dispatch input):
+#   core  : fmt, clippy, tests (Linux + macOS), cargo-deny (product and every
+#           fuzz workspace), license direction, deny targets, vendored fork
+#           upstream check (online) and its unit tests, FFI symbol check,
+#           third-party notices, default-rules tool self-test.
+#   apple : Swift bindings freshness, Rust core for Apple targets and the
+#           XCFrameworks, symbol check on the Apple slices, XcodeGen, unsigned
+#           xcodebuild build (iOS device, iOS Simulator, macOS) and the shared
+#           unit tests on macOS. String catalog check and Swift parse check.
+#   fuzz  : cargo-fuzz smoke run of every fuzz workspace (SECONDS= per target,
+#           default 60). Fuzzer output stays on the runner (--private); the
+#           job summary lists crash inputs by SHA-256 only.
+#   all   : core + apple + fuzz.
+#
+# Triggers: workflow_dispatch, or a push to main that changes
+# ci-requests/core-rs.env (how the project's AI engineer requests a run).
+# Only people with push access to this repo can trigger; never pull_request.
+# The request file is parsed as plain KEY=VALUE text with strict patterns and
+# is never executed.
+#
+# Safety rules (public repo, public logs):
+# - no pull_request / pull_request_target / workflow_run triggers;
+# - every action pinned to a full commit SHA (version in a comment);
+# - TARGET_REPO_PAT is used only by the checkout steps, never persisted;
+# - nothing is uploaded: no artifacts (fuzz crash inputs included);
+# - tools are built with `cargo install --locked` at pinned versions on every
+#   run, never restored from a cache; XcodeGen is checked against its SHA-256;
+# - ${{ }} expressions reach run scripts through env only;
+# - no signing, notarisation, deploy or cloud credentials.
+#
+# Secrets: TARGET_REPO_PAT (read access to the source repository; required),
+# CORE_RS_SOURCE (the source repository, "owner/name"; required),
+# CORE_RS_MASK (words to mask in the logs; optional).
+name: Rust core CI
+
+run-name: Rust core CI · ${{ github.event_name == 'push' && 'request (ci-requests/core-rs.env)' || format('{0} · {1}', inputs.suite, inputs.ref) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Source repository branch, tag, or SHA'
+        required: true
+        default: 'main'
+        type: string
+      suite:
+        description: 'core, apple, fuzz, or all'
+        required: true
+        default: 'core'
+        type: choice
+        options: [core, apple, fuzz, all]
+      seconds:
+        description: 'Fuzz seconds per target (fuzz / all only)'
+        required: false
+        default: '60'
+        type: string
+  push:
+    branches: [main]
+    paths: ['ci-requests/core-rs.env']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-rs-ci-${{ inputs.ref || 'request' }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_DENY_VERSION: 0.22.3
+  CARGO_ABOUT_VERSION: 0.9.3
+  CARGO_FUZZ_VERSION: 0.13.2
+  # Pinned nightly for reproducible fuzz builds; bump deliberately.
+  FUZZ_TOOLCHAIN: nightly-2026-12-11
+  # https://github.com/yonaskolb/XcodeGen/releases (MIT). Bump both together.
+  XCODEGEN_VERSION: 2.49.0
+  XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Reads the request (or the dispatch inputs) once and hands ref, suite and
+  # fuzz seconds to the other jobs. Checks that both secrets exist.
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.parse.outputs.ref }}
+      suite: ${{ steps.parse.outputs.suite }}
+      seconds: ${{ steps.parse.outputs.seconds }}
+    steps:
+      - name: Validate request and credentials
+        id: parse
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          CORE_RS_SOURCE: ${{ secrets.CORE_RS_SOURCE }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_SUITE: ${{ inputs.suite }}
+          INPUT_SECONDS: ${{ inputs.seconds }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/core-rs.env
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == 'push' ]]; then
+            # Download only the request file of this exact commit (public repo, no credentials).
+            REQ="$RUNNER_TEMP/core-rs-request.env"
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$REQ" || { echo '::error::Could not read ci-requests/core-rs.env at this commit.'; exit 64; }
+            # Plain text, read line by line; never sourced or executed.
+            REF="$(sed -n 's/^REF=//p' "$REQ" | head -n 1 | tr -d '\r')"
+            SUITE="$(sed -n 's/^SUITE=//p' "$REQ" | head -n 1 | tr -d '\r')"
+            SECONDS_PER_TARGET="$(sed -n 's/^SECONDS=//p' "$REQ" | head -n 1 | tr -d '\r')"
+          else
+            REF="$INPUT_REF"; SUITE="$INPUT_SUITE"; SECONDS_PER_TARGET="$INPUT_SECONDS"
+          fi
+          SUITE="${SUITE:-core}"; SECONDS_PER_TARGET="${SECONDS_PER_TARGET:-60}"
+          [[ -n "$REF" && "$REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#REF} -le 200 ]] || {
+            echo '::error::REF must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only, no leading dash).'; exit 64; }
+          [[ "$SUITE" =~ ^(core|apple|fuzz|all)$ ]] || { echo '::error::SUITE must be core, apple, fuzz, or all.'; exit 64; }
+          [[ "$SECONDS_PER_TARGET" =~ ^[0-9]{1,4}$ && "$SECONDS_PER_TARGET" -ge 10 && "$SECONDS_PER_TARGET" -le 3600 ]] || {
+            echo '::error::SECONDS must be an integer from 10 to 3600.'; exit 64; }
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing secret TARGET_REPO_PAT (read access to the source repository).'; exit 78; }
+          [[ "${CORE_RS_SOURCE:-}" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] || { echo '::error::Missing or malformed secret CORE_RS_SOURCE ("owner/name").'; exit 78; }
+          { echo "ref=$REF"; echo "suite=$SUITE"; echo "seconds=$SECONDS_PER_TARGET"; } >> "$GITHUB_OUTPUT"
+          echo "Source ref: $REF · suite: $SUITE"
+          { echo "### Rust core CI"; echo; echo "- Ref: \`$REF\`"; echo "- Suite: \`$SUITE\`"; } >> "$GITHUB_STEP_SUMMARY"
+
+  # ---------------------------------------------------------------- core ---
+
+  lint:
+    needs: request
+    if: needs.request.outputs.suite == 'core' || needs.request.outputs.suite == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: source/core
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      # rust-toolchain.toml pins the toolchain; `rustup toolchain install` reads it.
+      - run: rustup toolchain install || rustup show
+      - name: Cargo registry cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: core-rs-cargo-${{ runner.os }}-${{ hashFiles('source/core/Cargo.lock') }}
+          restore-keys: |
+            core-rs-cargo-${{ runner.os }}-
+      - name: Commit
+        run: echo "commit $(git rev-parse --short HEAD)" | tee -a "$GITHUB_STEP_SUMMARY"
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+
+  test:
+    needs: request
+    if: needs.request.outputs.suite == 'core' || needs.request.outputs.suite == 'all'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: source/core
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - run: rustup toolchain install || rustup show
+      - name: Cargo registry cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: core-rs-cargo-${{ runner.os }}-${{ hashFiles('source/core/Cargo.lock') }}
+          restore-keys: |
+            core-rs-cargo-${{ runner.os }}-
+      - name: cargo test
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          set -o pipefail
+          # Result lines plus failing-test output only, bounded.
+          cargo test --workspace --all-features --locked --no-fail-fast 2>&1 \
+            | grep -a -v -E '^\s+Running |^\s+Compiling |^\s+Doc-tests |^test .* \.\.\. ok$|^running [0-9]+ tests?$|^$' \
+            | cut -c1-2000 | tail -n 1500
+
+  policy:
+    needs: request
+    if: needs.request.outputs.suite == 'core' || needs.request.outputs.suite == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: source/core
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - run: rustup toolchain install || rustup show
+      - name: Cargo registry cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: core-rs-cargo-${{ runner.os }}-${{ hashFiles('source/core/Cargo.lock') }}
+          restore-keys: |
+            core-rs-cargo-${{ runner.os }}-
+      # Built on every run, never restored from a cache.
+      - name: Install cargo-deny and cargo-about
+        run: |
+          cargo install cargo-deny --version "$CARGO_DENY_VERSION" --locked --root "$RUNNER_TEMP/tools"
+          cargo install cargo-about --version "$CARGO_ABOUT_VERSION" --locked --features cli --root "$RUNNER_TEMP/tools"
+          echo "$RUNNER_TEMP/tools/bin" >> "$GITHUB_PATH"
+          echo "CARGO_ABOUT=$RUNNER_TEMP/tools/bin/cargo-about" >> "$GITHUB_ENV"
+      - name: cargo-deny (product workspace)
+        if: always()
+        run: cargo-deny --all-features check
+      - name: cargo-deny (every separate workspace)
+        if: always()
+        run: |
+          fail=0
+          for m in crates/*/fuzz/Cargo.toml bins/*/fuzz/Cargo.toml tools/default-rules/check/Cargo.toml; do
+            [[ -f "$m" ]] || continue
+            echo "::group::$m"
+            cargo-deny --manifest-path "$m" --all-features check || fail=1
+            echo "::endgroup::"
+          done
+          exit "$fail"
+      - name: License direction
+        if: always()
+        run: tools/check-license-direction.sh
+      - name: Deny targets
+        if: always()
+        run: '[[ ! -x tools/check-deny-targets.sh ]] || tools/check-deny-targets.sh'
+      - name: Vendored fork against its crates.io release (online)
+        if: always()
+        run: tools/check-vendor-upstream.sh --online
+      - name: Vendored fork unit tests
+        if: always()
+        run: '[[ ! -x tools/check-vendor-tests.sh ]] || tools/check-vendor-tests.sh'
+      - name: FFI symbols (host builds, with self-test)
+        if: always()
+        run: tools/check-ffi-symbols.sh --self-test
+      - name: Third-party notices are current
+        if: always()
+        run: tools/gen-third-party-notices.sh --check
+      - name: Default-rules tool (synthetic samples only)
+        if: always()
+        run: |
+          cargo fmt --check --manifest-path tools/default-rules/check/Cargo.toml
+          cargo clippy --locked --manifest-path tools/default-rules/check/Cargo.toml -- -D warnings
+          python3 -I tools/default-rules/pipeline.py self-test
+
+  # --------------------------------------------------------------- apple ---
+
+  apple-lint:
+    needs: request
+    if: needs.request.outputs.suite == 'apple' || needs.request.outputs.suite == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Mask names
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: String catalogs
+        working-directory: source
+        run: python3 -I apple/Scripts/check-strings.py
+      - name: Swift parse check (no Apple SDK on Linux)
+        working-directory: source
+        run: |
+          swift --version
+          find apple -name '*.swift' -not -path 'apple/Bindings/*' -print0 | xargs -0 -n1 swiftc -parse
+
+  apple-build:
+    needs: request
+    if: needs.request.outputs.suite == 'apple' || needs.request.outputs.suite == 'all'
+    runs-on: macos-15
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchains
+        run: |
+          xcodebuild -version
+          swift --version
+          cd core
+          rustup toolchain install
+          rustup target add aarch64-apple-ios aarch64-apple-ios-sim aarch64-apple-darwin x86_64-apple-darwin
+          rustc --version
+      - name: Cargo registry cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: core-rs-cargo-${{ runner.os }}-${{ hashFiles('source/core/Cargo.lock') }}
+          restore-keys: |
+            core-rs-cargo-${{ runner.os }}-
+      - name: Generate Swift bindings
+        run: apple/Scripts/gen-bindings.sh
+      - name: Committed bindings are current
+        id: bindings
+        continue-on-error: true
+        run: |
+          if ! git diff --exit-code --stat -- apple/Bindings/Generated; then
+            echo "::error::apple/Bindings/Generated is stale; run apple/Scripts/gen-bindings.sh and commit the result."
+            exit 1
+          fi
+      - name: Build Rust core and XCFrameworks
+        run: apple/Scripts/build-core.sh
+      - name: No host-only or test symbols in the shipped libraries
+        run: |
+          shopt -s nullglob
+          args=()
+          for side in tunnel app; do
+            for t in aarch64-apple-ios aarch64-apple-darwin x86_64-apple-darwin; do
+              for lib in apple/build/rust/"$side"/"$t"/lib*_"$side".a; do args+=(--lib "$side=$lib"); done
+            done
+          done
+          [[ ${#args[@]} -gt 0 ]] || { echo '::error::no Apple static libraries found'; exit 1; }
+          core/tools/check-ffi-symbols.sh "${args[@]}"
+      - name: Generate Xcode project
+        run: |
+          zip="$RUNNER_TEMP/xcodegen.zip"
+          curl -fsSL --retry 3 -o "$zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
+          echo "$XCODEGEN_SHA256  $zip" | shasum -a 256 -c -
+          unzip -q "$zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/xcodegen/bin/xcodegen" --version
+          cd apple && "$RUNNER_TEMP/xcodegen/bin/xcodegen" generate
+      # Project and scheme names are discovered, not written here.
+      - name: Discover project and schemes
+        run: |
+          set -euo pipefail
+          proj="$(ls -d apple/*.xcodeproj | head -n 1)"
+          [[ -n "$proj" ]] || { echo '::error::no Xcode project'; exit 1; }
+          list="$(xcodebuild -list -json -project "$proj")"
+          pick() { python3 -I -c 'import json,sys; s=json.load(sys.stdin)["project"]["schemes"]; m=[x for x in s if x.endswith(sys.argv[1])]; print(m[0] if m else "")' "$1" <<<"$list"; }
+          { echo "XC_PROJECT=$proj"; echo "XC_IOS=$(pick -iOS)"; echo "XC_MAC=$(pick -macOS)"; echo "XC_SHARED_TESTS=$(pick Shared-Tests)"; } >> "$GITHUB_ENV"
+      - name: Build iOS (device, unsigned)
+        run: |
+          xcodebuild build -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Debug \
+            -destination 'generic/platform=iOS' -derivedDataPath apple/build/dd -quiet \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Build iOS Simulator (unsigned)
+        if: always() && env.XC_PROJECT != ''
+        run: |
+          xcodebuild build -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath apple/build/dd -quiet \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Build macOS (unsigned)
+        if: always() && env.XC_PROJECT != ''
+        run: |
+          xcodebuild build -project "$XC_PROJECT" -scheme "$XC_MAC" -configuration Debug \
+            -destination 'generic/platform=macOS' -derivedDataPath apple/build/dd -quiet \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Shared unit tests (macOS)
+        if: always() && env.XC_PROJECT != '' && env.XC_SHARED_TESTS != ''
+        run: |
+          set +e
+          xcodebuild test -project "$XC_PROJECT" -scheme "$XC_SHARED_TESTS" -configuration Debug \
+            -destination 'platform=macOS' -derivedDataPath apple/build/dd \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" > "$RUNNER_TEMP/xctest.log" 2>&1
+          rc=$?
+          grep -E "Executed [0-9]+ tests?|error:|failed \(|\*\* TEST (SUCCEEDED|FAILED) \*\*" "$RUNNER_TEMP/xctest.log" | head -n 200
+          exit "$rc"
+      - name: Bindings verdict
+        if: always() && steps.bindings.outcome == 'failure'
+        run: |
+          echo '::error::Committed Swift bindings are stale (the build above used freshly generated ones).'
+          exit 1
+      - name: Extension binary sizes
+        if: always()
+        run: |
+          find apple/build/dd/Build/Products -path '*.appex/*' -type f -perm -111 -exec ls -l {} \; 2>/dev/null || true
+          find apple/build/dd/Build/Products -path '*.systemextension/Contents/MacOS/*' -type f -exec ls -l {} \; 2>/dev/null || true
+
+  # ---------------------------------------------------------------- fuzz ---
+
+  fuzz-plan:
+    needs: request
+    if: needs.request.outputs.suite == 'fuzz' || needs.request.outputs.suite == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      dirs: ${{ steps.list.outputs.dirs }}
+    steps:
+      - name: Mask names
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      # Directory names contain the masked project name, so they are passed
+      # as indices, not as names (a masked job output is dropped).
+      - id: list
+        working-directory: source/core
+        run: |
+          n="$(tools/fuzz-smoke.sh --list | python3 -I -c 'import json,sys; print(len(json.load(sys.stdin)))')"
+          echo "dirs=$(python3 -I -c 'import json,sys; print(json.dumps(list(range(int(sys.argv[1])))))' "$n")" >> "$GITHUB_OUTPUT"
+
+  fuzz:
+    needs: [request, fuzz-plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        index: ${{ fromJSON(needs.fuzz-plan.outputs.dirs) }}
+    env:
+      FUZZ_INDEX: ${{ matrix.index }}
+      FUZZ_SECONDS: ${{ needs.request.outputs.seconds }}
+    defaults:
+      run:
+        working-directory: source/core
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install || rustup show
+          rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+          rustc "+$FUZZ_TOOLCHAIN" --version
+      - name: Resolve workspace
+        run: |
+          d="$(tools/fuzz-smoke.sh --list | python3 -I -c 'import json,sys; print(json.load(sys.stdin)[int(sys.argv[1])])' "$FUZZ_INDEX")"
+          echo "FUZZ_DIR=$d" >> "$GITHUB_ENV"
+      # Built on every run, never restored from a cache.
+      - name: Install cargo-fuzz
+        run: |
+          cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked --root "$RUNNER_TEMP/cargo-fuzz"
+          echo "$RUNNER_TEMP/cargo-fuzz/bin" >> "$GITHUB_PATH"
+      - name: Restore corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: source/core/fuzz-corpus-cache
+          key: core-rs-fuzz-corpus-${{ matrix.index }}-${{ github.run_id }}
+          restore-keys: |
+            core-rs-fuzz-corpus-${{ matrix.index }}-
+      - name: Fuzz (output withheld)
+        run: |
+          set -euo pipefail
+          if [[ -d fuzz-corpus-cache ]]; then mkdir -p "$FUZZ_DIR/corpus" && cp -R fuzz-corpus-cache/. "$FUZZ_DIR/corpus/"; fi
+          # --private: the fuzzer's own output (which prints crashing inputs)
+          # stays on the runner; only target names and statuses are printed.
+          tools/fuzz-smoke.sh --seconds "$FUZZ_SECONDS" --private "$FUZZ_DIR"
+      - name: Stage corpus
+        if: always()
+        run: |
+          rm -rf fuzz-corpus-cache
+          if [[ -d "$FUZZ_DIR/corpus" ]]; then cp -R "$FUZZ_DIR/corpus" fuzz-corpus-cache; else mkdir -p fuzz-corpus-cache; fi
+      - name: Save corpus
+        if: always()
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: source/core/fuzz-corpus-cache
+          key: core-rs-fuzz-corpus-${{ matrix.index }}-${{ github.run_id }}
+      # Crash inputs are never uploaded from this public repository: the
+      # summary lists them by SHA-256 only, for a private security advisory.
+      - name: Crash inputs (hashes only)
+        if: failure()
+        run: tools/fuzz-crash-report.sh "$FUZZ_DIR" workflow_dispatch >> "$GITHUB_STEP_SUMMARY"
