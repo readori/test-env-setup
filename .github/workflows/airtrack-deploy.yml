@@ -712,16 +712,23 @@ jobs:
         shell: bash
         env:
           SHA: ${{ steps.build.outputs.sha }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
           TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
           TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
         run: |
           set -euo pipefail
+          # The operator token (derived as in the cloudflare job) opens the site's own comparison with its timetable.
+          token="$(python3 -c 'import hashlib,hmac,os;s=os.environ["SEED"].strip().encode();print(hmac.new(s,b"airtrack operator token v1",hashlib.sha256).hexdigest() if s else "")')"
+          [[ -z "$token" ]] || echo "::add-mask::$token"
+          printf 'COMPARE_TOKEN=%s\n' "$token" | bash "$RUNNER_TEMP/ssh/vm.sh" 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/swimcompare.env; echo env=staged'
           T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "S=$SHA"'
             $D rm -f airtrack-swimcompare >/dev/null 2>&1
             rc=0
             $D run --rm --name airtrack-swimcompare --read-only --tmpfs /tmp:size=16m --cpus 0.5 --memory 512m --pids-limit 128 \
               --cap-drop ALL --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro \
+              --env-file ~/airtrack/swimcompare.env \
               --entrypoint java "airtrack-swimtest:$S" -Xmx384m -jar /app/swimtest.jar compare 2>/dev/null || rc=$?
+            rm -f ~/airtrack/swimcompare.env
             echo "compare_exit=$rc"
             R=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null || true)
             [ "$R" = "airtrack-swimtest:$S" ] || $D rmi "airtrack-swimtest:$S" >/dev/null 2>&1; echo compare_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
