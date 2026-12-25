@@ -2,7 +2,7 @@
 # Merged from: airtrack-ci.yml, airtrack-testflight-info.yml, airtrack-push-state.yml, airtrack-ios.yml, airtrack-deploy.yml.
 name: AirTrack
 
-run-name: "${{ inputs.task == 'ci' && format('AirTrack CI · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack.env)' || (inputs.ref || 'main')) || inputs.task == 'testflight-info' && format('AirTrack TestFlight info · {0}', (inputs.mode == 'default' && 'show' || inputs.mode)) || inputs.task == 'push-state' && 'AirTrack push state' || inputs.task == 'ios' && format('AirTrack iOS · {0}{1}{2}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.build_number && format(' · build {0}', inputs.build_number) || '', inputs.server == 'preview' && ' · preview' || '') || inputs.task == 'deploy' && format('AirTrack deploy · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', (inputs.mode == 'default' && 'status' || inputs.mode), (inputs.ref || 'main'))) || 'AirTrack' }}"
+run-name: "${{ inputs.task == 'ci' && format('AirTrack CI · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack.env)' || (inputs.ref || 'main')) || inputs.task == 'testflight-info' && format('AirTrack TestFlight info · {0}', (inputs.mode == 'default' && 'show' || inputs.mode)) || inputs.task == 'push-state' && 'AirTrack push state' || inputs.task == 'ios' && format('AirTrack iOS · {0}{1}{2}{3}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.shots == 'probe' && ' probe' || '', inputs.build_number && format(' · build {0}', inputs.build_number) || '', inputs.server == 'preview' && ' · preview' || '') || inputs.task == 'deploy' && format('AirTrack deploy · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', (inputs.mode == 'default' && 'status' || inputs.mode), (inputs.ref || 'main'))) || 'AirTrack' }}"
 
 on:
   workflow_dispatch:
@@ -84,6 +84,14 @@ on:
         options:
           - production
           - preview
+      shots:
+        description: "[ios] verify mode only: all = every picture; probe = the short list in apps/ios/tools/probe.sh of the source, with processor time."
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - probe
       mirror:
         description: "[deploy] collector / all: also send every collection to the preview (keep = as it is now)"
         required: false
@@ -377,6 +385,7 @@ jobs:
       VERSION_INPUT: "${{ inputs.version }}"
       BUILD_NUMBER_INPUT: "${{ inputs.build_number }}"
       SERVER: "${{ inputs.server || 'production' }}"
+      SHOTS: "${{ inputs.shots || 'all' }}"
       PREVIEW_DOMAIN: "air-preview.readori.com"
     name: AirTrack iOS
     runs-on: macos-26
@@ -549,7 +558,18 @@ jobs:
             local running; running="$(xcrun simctl spawn "$UDID" launchctl list)"
             [[ "$running" == *"UIKitApplication:$EXPECTED_BUNDLE_ID"* ]] || { echo "::error::The app is not running after screen $name."; FAILED=1; }
           }
+          # The same, and the processor time the app used in the six seconds after the picture: a page
+          # that never stops laying itself out looks fine in a picture.
+          busy() {
+            local name="$1" pid a b; shot "$@"
+            pid="$(xcrun simctl spawn "$UDID" launchctl list | awk -v id="UIKitApplication:$EXPECTED_BUNDLE_ID" 'index($3, id) { print $1 }')"
+            used() { ps -p "${1:-0}" -o time= 2>/dev/null | awk -F: '{ print ($1 * 60 + $2) }' || true; }
+            a="$(used "$pid")"; sleep 6; b="$(used "$pid")"
+            echo "CPU $name: $(echo "${b:-0} - ${a:-0}" | bc) s in 6 s"
+            xcrun simctl io "$UDID" screenshot --type=png "$OUT/$name-later.png" > /dev/null 2>&1 || true
+          }
           FAILED=0
+          all_shots() {
           shot warmup 8 -demo YES
           for s in today airport hour flight pickup find search settings widgets; do shot "zh-$s" 3 -demo YES -lang zh -screen "$s"; done
           shot zh-sky 9 -demo YES -lang zh -screen sky
@@ -630,6 +650,12 @@ jobs:
           # AirTrack Pro and the timetables of our own making. An app from before them shows its first page here.
           for l in zh en es; do shot "$l-paywall" 3 -demo YES -lang "$l" -screen paywall; shot "$l-settings-pro" 4 -demo YES -lang "$l" -screen settings-pro; done
           shot dark-paywall 3 -demo YES -lang zh -appearance dark -screen paywall
+          # People by terminal, and the alerts of an airport.
+          for l in zh en; do shot "$l-today-terminal" 3 -demo YES -lang "$l" -pro YES -terminal 3 -scroll 0.2; done
+          shot dark-today-terminal 3 -demo YES -lang zh -appearance dark -pro YES -terminal 3 -scroll 0.2
+          shot zh-today-terminal-free 3 -demo YES -lang zh -scroll 0.2
+          for l in zh en es; do shot "$l-settings-alerts" 4 -demo YES -lang "$l" -pro YES -screen settings-alerts; done
+          shot zh-settings-alerts-free 4 -demo YES -lang zh -screen settings-alerts
           shot zh-today-pro 3 -demo YES -lang zh -pro YES
           shot zh-today-pro-scrolled 3 -demo YES -lang zh -pro YES -scroll 0.2
           shot zh-out-pro 3 -demo YES -lang zh -pro YES -screen out
@@ -682,6 +708,14 @@ jobs:
             shot preview-en-BUR-today 9 -live YES -lang en -airport BUR
             shot preview-es-ONT-today 9 -live YES -lang es -appearance dark -airport ONT
             cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log-preview.txt" || true
+          fi
+          }
+          if [[ "$SHOTS" == probe ]]; then
+            # A short list kept with the source, for a question about one page.
+            source "$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH/apps/ios/tools/probe.sh"
+            cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log-probe.txt" || true
+          else
+            all_shots
           fi
           rm -f "$OUT/warmup.png"
           echo "Screenshots: $(ls "$OUT" | wc -l | xargs)"
