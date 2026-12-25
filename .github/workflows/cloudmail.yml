@@ -1,0 +1,3101 @@
+# One file for all CloudMail tasks: choose one with the input "task".
+# Merged from: cloudmail-android.yml, cloudmail-ios.yml, cloudmail-deploy-ci.yml, cloudmail-push-gateway-deploy.yml.
+name: CloudMail
+
+run-name: "${{ inputs.task == 'android' && format('CloudMail Android {0} @ {1}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.source_ref) || inputs.task == 'ios' && 'CloudMail iOS' || inputs.task == 'deploy' && format('CloudMail public CI {0} @ {1}', (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode), inputs.source_ref) || inputs.task == 'push-gateway' && format('CF Mail push gateway deploy @ {0}', inputs.source_ref) || 'CloudMail' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to run
+        required: true
+        type: choice
+        options:
+          - android
+          - ios
+          - deploy
+          - push-gateway
+      mode:
+        description: "android: verify = debug build + tests + lint; bundle = signed .aab; internal = bundle + Play internal track (draft); play-check = open and delete a Play edit | deploy: Deploy mode (default = android verify, deploy deploy-and-migrate)"
+        required: false
+        type: choice
+        options:
+          - default
+          - verify
+          - bundle
+          - internal
+          - play-check
+          - deploy-and-migrate
+          - deploy
+        default: default
+      source_ref:
+        description: "android: Private readori/CloudMail branch, tag or SHA | ios: Private CloudMail branch, tag, or commit SHA to check out (default main) | deploy: Private CloudMail branch, tag, or commit SHA | push-gateway: Private CloudMail branch, tag, or commit SHA"
+        required: false
+        type: string
+        default: main
+      version:
+        description: "[android] versionName x.y.z (bundle/internal)"
+        required: false
+        type: string
+        default: 1.0.0
+      build_number:
+        description: "android: Build number 1..99 (bundle/internal) | ios: CFBundleVersion; 01 is normalized to 1; blank = GitHub run number (blank = android 1, ios none, must be given)"
+        required: false
+        type: string
+        default: ""
+      aab_pubkey:
+        description: "[android] base64 RSA public key PEM; set = encrypted 1-day artifact (bundle: .aab, verify: debug .apk)"
+        required: false
+        type: string
+        default: ""
+      gradle_version:
+        description: "[android] Gradle version to bootstrap the wrapper at"
+        required: false
+        type: string
+        default: 8.11.1
+      distribution:
+        description: "[ios] Choose CloudMail task"
+        required: false
+        type: choice
+        default: testflight
+        options:
+          - testflight
+          - sideload
+          - both
+          - archive
+          - appstore-metadata
+          - ipad-screenshots
+          - verify
+      app_version:
+        description: "[ios] CFBundleShortVersionString / App Store version, e.g. 1.0.0"
+        required: false
+        type: string
+        default: 1.0.0
+      release_notes:
+        description: "[ios] Optional notes for TestFlight or GitHub Sideload prerelease"
+        required: false
+        type: string
+        default: ""
+      signing_bootstrap:
+        description: "[ios] One-time only: force Match to regenerate/update the App Store profile after Apple capability changes (for example App Attest); certificate-repo write access required"
+        required: false
+        type: boolean
+        default: false
+      auto_repair_signing:
+        description: "[ios] Automatically repair a stale App Store provisioning profile once when APNs/signing entitlements changed"
+        required: false
+        type: boolean
+        default: true
+      xcode_track:
+        description: "[ios] Build toolchain: xcode-27 = Xcode 27.1+ / iOS 27.1 SDK (required for native iPhone Duo + iPadOS 27 layouts); xcode-26 = fallback"
+        required: false
+        type: choice
+        default: xcode-27
+        options:
+          - xcode-27
+          - xcode-26
+      cf_email_sending:
+        description: "[deploy] Declare the Cloudflare Email Service send_email binding `email` (outbound Email Sending)"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: "${{ inputs.task == 'android' && format('cloudmail-android-{0}-{1}', github.ref, (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.task == 'ios' && format('cloudmail-ios-{0}-{1}', github.ref, inputs.distribution) || inputs.task == 'deploy' && 'cloudmail-public-production' || inputs.task == 'push-gateway' && 'cfmail-push-gateway-production' || github.run_id }}"
+  cancel-in-progress: false
+
+jobs:
+  # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
+  check:
+    if: "${{ (inputs.task == 'android' && (!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"deploy-and-migrate\",\"deploy\"]'), (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode)))) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: |
+          echo '::error::This task does not have that option, or a required field is blank. See the field descriptions.'
+          exit 64
+
+  # ============================================================================
+  # task: android   (was cloudmail-android.yml)
+  # ============================================================================
+  # CloudMail Android build CI.
+  # Public CI repository -> private source repository (readori/CloudMail, mail-android).
+  #
+  #   verify     : JDK 17 + the runner's Android SDK -> assembleDebug + testDebugUnitTest + lintDebug.
+  #                No signing, nothing uploaded.
+  #   bundle     : unit tests, then a release .aab signed with CF Mail's own upload key
+  #                (CLOUDMAIL_ANDROID_UPLOAD_*; not RemoHop's ANDROID_UPLOAD_* nor Hourwave's RADIO_*),
+  #                and bundle checks (package, targetSdk 36, permission allow-list, no AD_ID, signature).
+  #                Nothing leaves the runner unless aab_pubkey is given (see below).
+  #   internal   : bundle, then upload it to the Play internal track as a draft release through the
+  #                Android Publisher API (PLAY_SERVICE_ACCOUNT_JSON; token masked, key file deleted at once).
+  #   play-check : only opens and deletes a Play edit, to check the API accepts com.readori.mail.
+  #
+  # aab_pubkey (bundle only, for the first hand-made upload in Play Console): base64 of an RSA public key
+  # PEM. The .aab is encrypted with a random AES-256 key wrapped with that RSA key, and both go up as a
+  # 1-day artifact, so only the holder of the private key can open it.
+  #
+  # Version: versionName = version; versionCode = major*1000000 + minor*10000 + patch*100 + build_number.
+
+  android-android:
+    permissions: { contents: read }
+    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && ((inputs.mode == 'default' && 'verify' || inputs.mode) != 'play-check') }}"
+    name: Build CloudMail Android
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      SOURCE_REPOSITORY: readori/CloudMail
+      TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+
+    steps:
+      - name: Validate inputs and credentials
+        shell: bash
+        env:
+          MODE: ${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ (inputs.build_number || '1') }}
+          GRADLE_VERSION: ${{ inputs.gradle_version }}
+        run: |
+          set -euo pipefail
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing repository secret TARGET_REPO_PAT'; exit 78; }
+          case "$MODE" in verify|bundle|internal) ;; *) echo "::error::Unknown mode"; exit 64 ;; esac
+          [[ "$GRADLE_VERSION" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo '::error::Invalid gradle_version'; exit 64; }
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '::error::version must be x.y.z'; exit 64; }
+          [[ "$BUILD" =~ ^[0-9]+$ ]] && (( BUILD >= 1 && BUILD <= 99 )) || { echo '::error::build_number 1..99'; exit 64; }
+
+      - name: Checkout private CloudMail source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ env.SOURCE_REPOSITORY }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Verify Android project checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f mail-android/settings.gradle.kts || { echo '::error::mail-android project not found at this ref.'; exit 64; }
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v4.4.0
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Bootstrap Gradle wrapper (pinned)
+        working-directory: mail-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gradle >/dev/null 2>&1; then
+            echo "::error::No preinstalled gradle on the runner to bootstrap the wrapper."; exit 69
+          fi
+          gradle --version
+          gradle wrapper --gradle-version "${{ inputs.gradle_version }}" --distribution-type bin --no-daemon
+          ./gradlew --version
+
+      - name: Compile + unit tests (assembleDebug + testDebugUnitTest + lintDebug)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' }}"
+        working-directory: mail-android
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false
+        run: |
+          set -euo pipefail
+          : "${ANDROID_HOME:=${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ./gradlew --no-daemon --stacktrace :app:assembleDebug :app:testDebugUnitTest :app:lintDebug
+
+      - name: Verify summary
+        if: "${{ success() && (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' }}"
+        shell: bash
+        run: |
+          {
+            echo '## CloudMail Android verify'
+            echo
+            echo "- Source: \`readori/CloudMail@${{ inputs.source_ref }}\`"
+            echo "- Gradle: \`${{ inputs.gradle_version }}\` · JDK 17 · runner Android SDK"
+            echo '- Built `:app:assembleDebug` + `:app:testDebugUnitTest` + `:app:lintDebug` (unsigned). No bundle uploaded.'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt the debug APK for one recipient
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' && inputs.aab_pubkey != '' }}"
+        working-directory: mail-android
+        shell: bash
+        env:
+          PUB: ${{ inputs.aab_pubkey }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/apk-out"
+          printf '%s' "$PUB" | base64 -d > "$RUNNER_TEMP/pub.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/pub.pem" -noout || { echo '::error::aab_pubkey is not a public key PEM'; exit 1; }
+          openssl rand 32 > "$RUNNER_TEMP/k"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256             -in "$RUNNER_TEMP/k" -out "$RUNNER_TEMP/apk-out/cfmail.key.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:"$RUNNER_TEMP/k"             -in app/build/outputs/apk/debug/app-debug.apk -out "$RUNNER_TEMP/apk-out/cfmail-debug.apk.enc"
+          rm -f "$RUNNER_TEMP/k"
+
+      - name: Upload the encrypted debug APK (1 day)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' && inputs.aab_pubkey != '' }}"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cfmail-debug-apk-encrypted
+          path: ${{ runner.temp }}/apk-out/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Signed release bundle
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'bundle' || (inputs.mode == 'default' && 'verify' || inputs.mode) == 'internal' }}"
+        working-directory: mail-android
+        shell: bash
+        env:
+          GRADLE_OPTS: -Dorg.gradle.daemon=false
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ (inputs.build_number || '1') }}
+          KEYSTORE_BASE64: ${{ secrets.CLOUDMAIL_ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.CLOUDMAIL_ANDROID_UPLOAD_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CLOUDMAIL_ANDROID_UPLOAD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CLOUDMAIL_ANDROID_UPLOAD_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" ]] || { echo '::error::Missing CLOUDMAIL_ANDROID_UPLOAD_* secrets.'; exit 78; }
+          [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]
+          CODE=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 10000 + BASH_REMATCH[3] * 100 + BUILD ))
+          echo "versionName=$VERSION versionCode=$CODE"
+          umask 077
+          KS="$RUNNER_TEMP/upload.p12"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$KS"
+          ./gradlew --no-daemon -q :app:testDebugUnitTest :app:bundleRelease \
+            -Pcfmail.versionCode="$CODE" -Pcfmail.versionName="$VERSION" \
+            -Pandroid.injected.signing.store.file="$KS" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
+            -Pandroid.injected.signing.key.password="$KEY_PASSWORD" > "$RUNNER_TEMP/b.log" 2>&1 \
+            || { rm -f "$KS"; grep -E "^e: |error:|ERROR|FAILURE|FAILED|What went wrong|Missing class" -A3 "$RUNNER_TEMP/b.log" | head -80; exit 1; }
+          rm -f "$KS"
+
+      - name: Bundle checks (package, targetSdk, permissions, signature)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'bundle' || (inputs.mode == 'default' && 'verify' || inputs.mode) == 'internal' }}"
+        working-directory: mail-android
+        shell: bash
+        run: |
+          set -euo pipefail
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          curl -sSfLo "$RUNNER_TEMP/bundletool.jar" https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar
+          MANIFEST=$(java -jar "$RUNNER_TEMP/bundletool.jar" dump manifest --bundle="$AAB")
+          grep -q 'package="com.readori.mail"' <<<"$MANIFEST" || { echo '::error::package is not com.readori.mail'; exit 1; }
+          grep -q 'android:targetSdkVersion="36"' <<<"$MANIFEST" || { echo '::error::targetSdk is not 36'; exit 1; }
+          grep -q 'com.android.vending.BILLING' <<<"$MANIFEST" || { echo '::error::no BILLING permission'; exit 1; }
+          if grep -q 'AD_ID' <<<"$MANIFEST"; then echo '::error::AD_ID permission must not be declared'; exit 1; fi
+          ALLOWED='INTERNET|ACCESS_NETWORK_STATE|POST_NOTIFICATIONS|BILLING|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+          EXTRA=$(grep -o 'uses-permission[^>]*android:name="[^"]*"' <<<"$MANIFEST" | sed 's/.*name="//;s/"//;s/.*\.//' | grep -Ev "^($ALLOWED)$" || true)
+          [ -z "$EXTRA" ] || { echo "::error::unexpected permissions: $EXTRA"; exit 1; }
+          grep -o 'android:versionCode="[^"]*"\|android:versionName="[^"]*"' <<<"$MANIFEST" | head -2
+          jarsigner -verify "$AAB" > /dev/null || { echo '::error::bundle signature does not verify'; exit 1; }
+          ls -l "$AAB" | awk '{print "bundle checks passed,", $5, "bytes"}'
+
+      - name: Encrypt the bundle for one recipient
+        if: "${{ ((inputs.mode == 'default' && 'verify' || inputs.mode) == 'bundle' || (inputs.mode == 'default' && 'verify' || inputs.mode) == 'internal') && inputs.aab_pubkey != '' }}"
+        working-directory: mail-android
+        shell: bash
+        env:
+          PUB: ${{ inputs.aab_pubkey }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p "$RUNNER_TEMP/out"
+          printf '%s' "$PUB" | base64 -d > "$RUNNER_TEMP/pub.pem"
+          openssl pkey -pubin -in "$RUNNER_TEMP/pub.pem" -noout || { echo '::error::aab_pubkey is not a public key PEM'; exit 1; }
+          openssl rand 32 > "$RUNNER_TEMP/k"
+          openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/pub.pem" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 \
+            -in "$RUNNER_TEMP/k" -out "$RUNNER_TEMP/out/cfmail.key.enc"
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass file:"$RUNNER_TEMP/k" \
+            -in app/build/outputs/bundle/release/app-release.aab -out "$RUNNER_TEMP/out/cfmail.aab.enc"
+          rm -f "$RUNNER_TEMP/k"
+
+      - name: Upload the encrypted bundle (1 day)
+        if: "${{ ((inputs.mode == 'default' && 'verify' || inputs.mode) == 'bundle' || (inputs.mode == 'default' && 'verify' || inputs.mode) == 'internal') && inputs.aab_pubkey != '' }}"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cfmail-aab-encrypted
+          path: ${{ runner.temp }}/out/
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload to Play internal testing (draft)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'internal' }}"
+        working-directory: mail-android
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          VNAME: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          umask 077
+          AAB=app/build/outputs/bundle/release/app-release.aab
+          umask 077
+          SA="$RUNNER_TEMP/sa.json"; printf '%s' "$PLAY_JSON" > "$SA"
+          KEY="$RUNNER_TEMP/sa.pem"
+          EMAIL="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));open(sys.argv[2],"w").write(d["private_key"]);print(d["client_email"])' "$SA" "$KEY")"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          HDR="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          CLAIMS="$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/androidpublisher","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$EMAIL" "$NOW" "$((NOW + 1800))" | b64url)"
+          SIG="$(printf '%s.%s' "$HDR" "$CLAIMS" | openssl dgst -sha256 -sign "$KEY" -binary | b64url)"
+          rm -f "$KEY" "$SA"
+          TOKEN="$(curl -fsS --max-time 30 https://oauth2.googleapis.com/token \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$HDR.$CLAIMS.$SIG" | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')" \
+            || { echo '::error::Could not get a Google access token (service account key or clock).'; exit 1; }
+          echo "::add-mask::$TOKEN"
+          API="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.readori.mail"
+          call() { # method url [curl args...]; prints the body, fails with Google's message on stderr (so it reaches the log when stdout is captured or dropped)
+            local m="$1" u="$2"; shift 2
+            local out code
+            out="$(curl -sS --max-time 600 -X "$m" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$u" "$@")"
+            code="${out##*$'\n'}"; out="${out%$'\n'*}"
+            if [[ "$code" != 2* ]]; then
+              python3 -c 'import json,sys
+          try: e=json.loads(sys.argv[1])["error"]; print("Play API %s: %s" % (e.get("code"), e.get("message","")[:400]))
+          except Exception: print("Play API HTTP", sys.argv[2])' "$out" "$code" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+          EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
+            || { echo '::error::Could not open a Play edit.'; exit 1; }
+          UP="$(call POST "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/com.readori.mail/edits/$EDIT/bundles?uploadType=media" \
+            -H 'Content-Type: application/octet-stream' --data-binary "@$AAB" | python3 -c 'import json,sys;print(json.load(sys.stdin)["versionCode"])')" \
+            || { echo '::error::Bundle upload failed.'; exit 1; }
+          BODY="$(printf '{"track":"internal","releases":[{"name":"%s (%s)","versionCodes":["%s"],"status":"draft"}]}' "$VNAME" "$UP" "$UP")"
+          call PUT "$API/edits/$EDIT/tracks/internal" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || { echo '::error::Track update failed.'; exit 1; }
+          call POST "$API/edits/$EDIT:commit" > /dev/null || { echo '::error::Commit of the Play edit failed.'; exit 1; }
+          echo "Uploaded version code $UP to internal (draft)."
+
+  android-play-check:
+    permissions: { contents: read }
+    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && ((inputs.mode == 'default' && 'verify' || inputs.mode) == 'play-check') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Open and delete a Play edit
+        env:
+          PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SA="$RUNNER_TEMP/sa.json"; printf '%s' "$PLAY_JSON" > "$SA"
+          KEY="$RUNNER_TEMP/sa.pem"
+          EMAIL="$(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));open(sys.argv[2],"w").write(d["private_key"]);print(d["client_email"])' "$SA" "$KEY")"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          HDR="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          CLAIMS="$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/androidpublisher","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$EMAIL" "$NOW" "$((NOW + 1800))" | b64url)"
+          SIG="$(printf '%s.%s' "$HDR" "$CLAIMS" | openssl dgst -sha256 -sign "$KEY" -binary | b64url)"
+          rm -f "$KEY" "$SA"
+          TOKEN="$(curl -fsS --max-time 30 https://oauth2.googleapis.com/token \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$HDR.$CLAIMS.$SIG" | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')" \
+            || { echo '::error::Could not get a Google access token (service account key or clock).'; exit 1; }
+          echo "::add-mask::$TOKEN"
+          API="https://androidpublisher.googleapis.com/androidpublisher/v3/applications/com.readori.mail"
+          call() { # method url [curl args...]; prints the body, fails with Google's message on stderr (so it reaches the log when stdout is captured or dropped)
+            local m="$1" u="$2"; shift 2
+            local out code
+            out="$(curl -sS --max-time 600 -X "$m" -H "Authorization: Bearer $TOKEN" -w '\n%{http_code}' "$u" "$@")"
+            code="${out##*$'\n'}"; out="${out%$'\n'*}"
+            if [[ "$code" != 2* ]]; then
+              python3 -c 'import json,sys
+          try: e=json.loads(sys.argv[1])["error"]; print("Play API %s: %s" % (e.get("code"), e.get("message","")[:400]))
+          except Exception: print("Play API HTTP", sys.argv[2])' "$out" "$code" >&2
+              return 1
+            fi
+            printf '%s' "$out"
+          }
+          EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
+            || { echo '::error::Could not open a Play edit.'; exit 1; }
+          call DELETE "$API/edits/$EDIT" > /dev/null || true
+          echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
+
+  # ============================================================================
+  # task: ios   (was cloudmail-ios.yml)
+  # ============================================================================
+  # Default to read-only. The iOS job receives contents:write only because
+  # sideload/both can publish an IPA prerelease to THIS public workflow repository.
+  # Private source and Match repositories use dedicated PATs.
+
+  # ========================================================================
+  # iOS distribution: TestFlight / Sideload / Both / signed Archive
+  # ========================================================================
+  ios-ios:
+    name: Build CloudMail iOS
+    if: "${{ inputs.task == 'ios' && (inputs.distribution == 'testflight' || inputs.distribution == 'sideload' || inputs.distribution == 'both' || inputs.distribution == 'archive' || inputs.distribution == 'verify') }}"
+    permissions:
+      contents: write
+    # iPhone Duo / iPadOS 27 native layouts need the iOS 27.1 SDK. GitHub ships
+    # Xcode 27 only on the arm64 `xcode-27` image; xcode-26 stays as a fallback.
+    runs-on: ${{ inputs.xcode_track == 'xcode-26' && 'macos-15' || 'xcode-27' }}
+    timeout-minutes: 90
+
+    env:
+      CLOUDMAIL_APP_VERSION: ${{ inputs.app_version }}
+      CLOUDMAIL_BUILD_NUMBER: ${{ inputs.build_number != '' && inputs.build_number || github.run_number }}
+      DISTRIBUTION: ${{ inputs.distribution }}
+
+    # Surfaced at the job level (not just inside the verify step) so the
+    # Release Archive Gate — or any downstream consumer — can read the
+    # signed archive's integrity hash without re-deriving it.
+    outputs:
+      archive_sha256: ${{ steps.verify_archive.outputs.archive_sha256 }}
+      archive_checksum_path: ${{ steps.verify_archive.outputs.checksum_path }}
+
+    steps:
+      # ----------------------------------------------------------------------
+      # 1. Public workflow repository -> target private source repository
+      # ----------------------------------------------------------------------
+      - name: Checkout Target Private Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: 'readori/CloudMail'
+          ref: ${{ inputs.source_ref || 'main' }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: './'
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify private repository checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Private source commit: $(git rev-parse --short HEAD)"
+
+          test -d mail-ios || {
+            echo '::error::Private repository was checked out, but mail-ios/ was not found.'
+            exit 1
+          }
+
+          test -f mail-ios/CloudMail.xcodeproj/project.pbxproj || {
+            echo '::error::mail-ios/CloudMail.xcodeproj was not found.'
+            exit 1
+          }
+
+      # ----------------------------------------------------------------------
+      # 2. Xcode / SDK
+      # ----------------------------------------------------------------------
+      - name: Select Xcode (27.1+ for iPhone Duo)
+        shell: bash
+        env:
+          XCODE_TRACK: ${{ inputs.xcode_track || 'xcode-27' }}
+        run: |
+          set -euo pipefail
+
+          case "$XCODE_TRACK" in
+            xcode-27) WANT_MAJOR=27; MIN_VERSION=27.1 ;;
+            xcode-26) WANT_MAJOR=26; MIN_VERSION=26.0 ;;
+            *) echo "::error::Unknown xcode_track: $XCODE_TRACK"; exit 1 ;;
+          esac
+
+          # Pick the newest non-beta Xcode of the requested major version by its
+          # real CFBundleShortVersionString (file names such as Xcode_27.app vs
+          # Xcode_27.1.app do not sort reliably). Runner images expose betas through
+          # symlinks without "beta" in the name (Xcode_27.2.app -> Xcode_27.2_beta_2.app),
+          # so filter on the resolved path: App Store Connect rejects beta-built uploads.
+          XCODE_APP=""
+          BEST_VERSION=""
+          for link in /Applications/Xcode*.app; do
+            [[ -d "$link/Contents/Developer" ]] || continue
+            app="$(cd "$link" && pwd -P)"
+            case "$app" in *[Bb]eta*) continue ;; esac
+            version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            [[ "${version%%.*}" == "$WANT_MAJOR" ]] || continue
+            if [[ -z "$BEST_VERSION" ]] || [[ "$(printf '%s\n%s\n' "$BEST_VERSION" "$version" | sort -V | tail -1)" == "$version" ]]; then
+              BEST_VERSION="$version"
+              XCODE_APP="$app"
+            fi
+          done
+
+          if [[ -z "$XCODE_APP" ]]; then
+            echo "::error::No Xcode $WANT_MAJOR.x installation was found on this runner ($XCODE_TRACK)."
+            ls -1 /Applications | grep '^Xcode' || true
+            exit 1
+          fi
+          if [[ "$(printf '%s\n%s\n' "$MIN_VERSION" "$BEST_VERSION" | sort -V | head -1)" != "$MIN_VERSION" ]]; then
+            echo "::error::$XCODE_TRACK requires Xcode $MIN_VERSION or later. Newest found: $BEST_VERSION"
+            exit 1
+          fi
+
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          echo "Selected Xcode: $XCODE_APP ($BEST_VERSION)"
+          xcodebuild -version
+          if xcodebuild -version | grep -qi beta || [[ "$(xcode-select -p)" == *[Bb]eta* ]]; then
+            echo "::error::Selected Xcode is a beta; App Store Connect rejects beta-built uploads."
+            exit 1
+          fi
+
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK: $IOS_SDK"
+          echo "Runner architecture: $(uname -m)"
+          if [[ "$XCODE_TRACK" == "xcode-26" ]]; then
+            echo "::warning::Built with the iOS $IOS_SDK SDK: iPhone Duo shows this build letterboxed. Use xcode_track=xcode-27 for App Store releases."
+          fi
+
+      # ----------------------------------------------------------------------
+      # 3. Validate inputs / secrets
+      # ----------------------------------------------------------------------
+      - name: Validate common inputs and private repository secret
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || {
+            echo '::error::Missing Repository secret: TARGET_REPO_PAT'
+            exit 78
+          }
+
+          source mail-ios/scripts/ci_version_utils.sh
+          RAW_BUILD_NUMBER="$CLOUDMAIL_BUILD_NUMBER"
+          if ! NORMALIZED_BUILD_NUMBER="$(normalize_positive_build_number "$RAW_BUILD_NUMBER")"; then
+            echo "::error::build_number must be a positive integer greater than zero: $RAW_BUILD_NUMBER"
+            exit 64
+          fi
+          if [[ "$NORMALIZED_BUILD_NUMBER" != "$RAW_BUILD_NUMBER" ]]; then
+            echo "::notice::Normalized build_number $RAW_BUILD_NUMBER -> $NORMALIZED_BUILD_NUMBER"
+          fi
+          CLOUDMAIL_BUILD_NUMBER="$NORMALIZED_BUILD_NUMBER"
+          echo "CLOUDMAIL_BUILD_NUMBER=$CLOUDMAIL_BUILD_NUMBER" >> "$GITHUB_ENV"
+
+          [[ "$CLOUDMAIL_APP_VERSION" =~ ^[0-9]+([.][0-9]+){1,2}$ ]] || {
+            echo "::error::app_version must look like 1.0 or 1.0.0: $CLOUDMAIL_APP_VERSION"
+            exit 64
+          }
+
+          case "$DISTRIBUTION" in
+            testflight|sideload|both|archive|verify) ;;
+            *)
+              echo "::error::Unsupported iOS distribution task: $DISTRIBUTION"
+              exit 64
+              ;;
+          esac
+
+          if [[ '${{ inputs.signing_bootstrap }}' == 'true' && "$DISTRIBUTION" == 'sideload' ]]; then
+            echo '::error::signing_bootstrap only applies to testflight, both, or archive.'
+            exit 64
+          fi
+
+          echo "Task: $DISTRIBUTION"
+          echo "Version: $CLOUDMAIL_APP_VERSION ($CLOUDMAIL_BUILD_NUMBER)"
+
+      - name: Validate App Store Match secrets
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        shell: bash
+        env:
+          ASC_APP_ID: ${{ secrets.CFMAIL_ASC_APP_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          APNS_BUNDLE_ID: ${{ secrets.APNS_BUNDLE_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+
+          required=(
+            ASC_APP_ID
+            ASC_ISSUER_ID
+            ASC_KEY_ID
+            ASC_PRIVATE_KEY
+            ASC_TEAM_ID
+            MATCH_PASSWORD
+          )
+
+          missing=0
+          for name in "${required[@]}"; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing Repository secret required for App Store signing: $name"
+              missing=1
+            fi
+          done
+          (( missing == 0 )) || exit 78
+
+          [[ "$ASC_APP_ID" =~ ^[0-9]+$ ]] || {
+            echo '::error::ASC_APP_ID must be the numeric App Store Connect Apple ID.'
+            exit 64
+          }
+
+          if [[ -n "${APNS_BUNDLE_ID:-}" && "$APNS_BUNDLE_ID" != 'com.readori.mail' ]]; then
+            echo "::error::APNS_BUNDLE_ID must be com.readori.mail, got: $APNS_BUNDLE_ID"
+            exit 78
+          fi
+
+          if [[ -n "${APNS_TEAM_ID:-}" && "$APNS_TEAM_ID" != "$ASC_TEAM_ID" ]]; then
+            echo '::error::APNS_TEAM_ID must match ASC_TEAM_ID.'
+            exit 78
+          fi
+
+      # ----------------------------------------------------------------------
+      # 4. Private project QA / Xcode preflight
+      # ----------------------------------------------------------------------
+      - name: Normalize repository script permissions
+        working-directory: mail-ios
+        shell: bash
+        run: chmod +x scripts/*.sh || true
+
+      - name: Generate CF Mail App Icon
+        working-directory: mail-ios
+        shell: bash
+        run: /bin/bash scripts/generate_cfmail_app_icon.sh
+
+      - name: Static iOS QA
+        working-directory: mail-ios
+        shell: bash
+        run: /bin/bash scripts/phase11_static_qa.sh
+
+      - name: Resolve Swift packages and validate Xcode project
+        working-directory: mail-ios
+        shell: bash
+        run: /bin/bash scripts/ci_xcode_preflight.sh
+
+      # ----------------------------------------------------------------------
+      # 5V. verify: compile-only check of a source ref.
+      #     Unsigned generic-iOS build plus Swift-based contract tests; no signing
+      #     secrets, no TestFlight upload, no IPA artifact or release.
+      # ----------------------------------------------------------------------
+      - name: Verify build (unsigned, no distribution)
+        if: ${{ inputs.distribution == 'verify' }}
+        working-directory: mail-ios
+        shell: bash
+        env:
+          CONFIGURATION: Release
+        run: |
+          set -euo pipefail
+          /bin/bash scripts/test_cloudmail_300_compatibility.sh
+          /bin/bash scripts/ci_xcode_build.sh
+
+      # ----------------------------------------------------------------------
+      # 5A. Optional Sideload IPA
+      #     Unsigned IPA; does NOT require Apple distribution signing secrets.
+      # ----------------------------------------------------------------------
+      - name: Build Sideload IPA
+        id: sideload
+        if: ${{ inputs.distribution == 'sideload' || inputs.distribution == 'both' }}
+        working-directory: mail-ios
+        shell: bash
+        run: /bin/bash scripts/ci_build_sideload_ipa.sh
+
+      - name: Verify Sideload IPA
+        if: ${{ inputs.distribution == 'sideload' || inputs.distribution == 'both' }}
+        shell: bash
+        env:
+          IPA_PATH: ${{ steps.sideload.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${IPA_PATH:-}" || ! -f "$IPA_PATH" ]]; then
+            echo "::error::Sideload IPA was not produced: ${IPA_PATH:-<empty>}"
+            exit 65
+          fi
+          echo "Sideload IPA: $IPA_PATH"
+          ls -lh "$IPA_PATH"
+
+      # Publish the Sideload IPA to the PUBLIC workflow repository, not to the
+      # checked-out private source repository. --repo is intentionally explicit.
+      - name: Publish Sideload IPA to GitHub Release
+        if: ${{ inputs.distribution == 'sideload' || inputs.distribution == 'both' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IPA_PATH: ${{ steps.sideload.outputs.ipa_path }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          PUBLIC_RELEASE_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_TAG="cloudmail-sideload-v${CLOUDMAIL_APP_VERSION}-b${CLOUDMAIL_BUILD_NUMBER}-run${GITHUB_RUN_NUMBER}"
+          RELEASE_TITLE="CloudMail Sideload v${CLOUDMAIL_APP_VERSION} (${CLOUDMAIL_BUILD_NUMBER})"
+          SOURCE_COMMIT="$(git rev-parse --short HEAD)"
+
+          NOTES_FILE="$RUNNER_TEMP/cloudmail-sideload-release-notes.md"
+          {
+            echo "CloudMail iOS sideload IPA"
+            echo
+            echo "- Version: \`${CLOUDMAIL_APP_VERSION}\`"
+            echo "- Build: \`${CLOUDMAIL_BUILD_NUMBER}\`"
+            echo "- Private source: \`readori/CloudMail@${{ inputs.source_ref || 'main' }}\`"
+            echo "- Source commit: \`${SOURCE_COMMIT}\`"
+            echo "- GitHub workflow run: \`${GITHUB_RUN_NUMBER}\`"
+            echo
+            echo '> This is a sideload build and is not an App Store/TestFlight distribution package.'
+            if [[ -n "${RELEASE_NOTES:-}" ]]; then
+              echo
+              echo '## Notes'
+              echo
+              printf '%s\n' "$RELEASE_NOTES"
+            fi
+          } > "$NOTES_FILE"
+
+          gh release create "$RELEASE_TAG" \
+            "$IPA_PATH" \
+            --repo "$PUBLIC_RELEASE_REPO" \
+            --title "$RELEASE_TITLE" \
+            --notes-file "$NOTES_FILE" \
+            --prerelease \
+            --target "$GITHUB_SHA"
+
+          echo "Sideload Release: https://github.com/${PUBLIC_RELEASE_REPO}/releases/tag/${RELEASE_TAG}" >> "$GITHUB_STEP_SUMMARY"
+
+      # ----------------------------------------------------------------------
+      # 5B. App Store signed package / Archive / TestFlight
+      #     Fastlane Match is the signing source of truth.
+      # ----------------------------------------------------------------------
+      - name: Configure Fastlane Match HTTPS authentication
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || {
+            echo '::error::Missing Repository secret: TARGET_REPO_PAT'
+            exit 78
+          }
+
+          MATCH_AUTH="$(printf '%s:%s' 'readori' "$TARGET_REPO_PAT" | base64 | tr -d '\n')"
+          echo "::add-mask::$MATCH_AUTH"
+          echo "MATCH_GIT_BASIC_AUTHORIZATION=$MATCH_AUTH" >> "$GITHUB_ENV"
+          echo "MATCH_GIT_URL=https://github.com/readori/readori-certificates.git" >> "$GITHUB_ENV"
+          echo "MATCH_GIT_BRANCH=main" >> "$GITHUB_ENV"
+
+          # readori-certificates' default branch (HEAD) is "master", but the
+          # signing certificates themselves only live on "main" — do NOT
+          # derive this from the repo's default branch. It must stay a fixed
+          # "main" regardless of what HEAD points to.
+          CERT_REPO_URL='https://github.com/readori/readori-certificates.git'
+          git -c http.extraheader="AUTHORIZATION: basic $MATCH_AUTH" \
+            ls-remote --exit-code --heads "$CERT_REPO_URL" main >/dev/null || {
+              echo '::error::Match branch main does not exist in readori/readori-certificates.'
+              exit 78
+            }
+          echo 'TARGET_REPO_PAT can read readori/readori-certificates@main.'
+
+          if [[ '${{ inputs.signing_bootstrap }}' == 'true' || '${{ inputs.auto_repair_signing }}' == 'true' ]]; then
+            PROBE_DIR="$(mktemp -d)"
+            trap 'rm -rf "$PROBE_DIR"' EXIT
+            git -c http.extraheader="AUTHORIZATION: basic $MATCH_AUTH" \
+              clone --depth=1 --branch main --single-branch "$CERT_REPO_URL" "$PROBE_DIR" >/dev/null 2>&1
+
+            PROBE_REF="refs/heads/__cloudmail_match_permission_probe_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+            if ! git -C "$PROBE_DIR" \
+              -c http.extraheader="AUTHORIZATION: basic $MATCH_AUTH" \
+              push --dry-run origin "HEAD:$PROBE_REF" >/dev/null 2>&1; then
+              echo '::error::Signing repair requires TARGET_REPO_PAT Contents: Read and write for readori/readori-certificates.'
+              exit 78
+            fi
+            echo 'Match repository write permission dry-run: PASS'
+          fi
+
+      - name: Verify release entitlements from private source
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_ENTITLEMENTS='CloudMailRelease.entitlements'
+          FASTFILE='fastlane/Fastfile'
+
+          test -f "$RELEASE_ENTITLEMENTS" || {
+            echo "::error::Missing $RELEASE_ENTITLEMENTS in private source checkout."
+            exit 66
+          }
+          test -f "$FASTFILE" || {
+            echo "::error::Missing $FASTFILE in private source checkout."
+            exit 66
+          }
+
+          APP_ATTEST="$(/usr/libexec/PlistBuddy -c 'Print :com.apple.developer.devicecheck.appattest-environment' "$RELEASE_ENTITLEMENTS" 2>/dev/null || true)"
+          APNS_ENV="$(/usr/libexec/PlistBuddy -c 'Print :aps-environment' "$RELEASE_ENTITLEMENTS" 2>/dev/null || true)"
+
+          [[ -z "$APP_ATTEST" ]] || {
+            echo "::error::Release App Attest environment entitlement must be omitted for TestFlight/App Store signing; got: $APP_ATTEST"
+            exit 65
+          }
+          [[ "$APNS_ENV" == 'production' ]] || {
+            echo "::error::Release entitlement aps-environment must be production; got: ${APNS_ENV:-missing}"
+            exit 65
+          }
+
+          # App Attest Environment is intentionally omitted. Apple uses sandbox
+          # when the environment entitlement is absent during development, and
+          # TestFlight/App Store distributions use production regardless of this
+          # entitlement. APNs remains provisioning-profile authorized.
+          echo 'Private release entitlements: App Attest environment omitted, APNs=production.'
+
+      - name: Install pinned Fastlane
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle config set path vendor/bundle
+          bundle install --jobs 4 --retry 3
+          bundle exec fastlane --version
+
+      - name: Preflight and repair App Store provisioning profile
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        working-directory: mail-ios
+        shell: bash
+        env:
+          CLOUDMAIL_BUNDLE_ID: com.readori.mail
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_URL: ${{ env.MATCH_GIT_URL }}
+          MATCH_GIT_BRANCH: ${{ env.MATCH_GIT_BRANCH }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ env.MATCH_GIT_BASIC_AUTHORIZATION }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          SIGNING_BOOTSTRAP: ${{ inputs.signing_bootstrap && 'true' || 'false' }}
+          AUTO_REPAIR_SIGNING: ${{ inputs.auto_repair_signing && 'true' || 'false' }}
+        run: |
+          set -euo pipefail
+
+          API_KEY_JSON="$RUNNER_TEMP/cloudmail-asc-api-key.json"
+          PROFILE_SCAN_DIR="$RUNNER_TEMP/cloudmail-profile-scan"
+          mkdir -p "$PROFILE_SCAN_DIR"
+          trap 'rm -f "$API_KEY_JSON"; rm -rf "$PROFILE_SCAN_DIR"' EXIT
+
+          python3 - "$API_KEY_JSON" <<'PY'
+          import json
+          import os
+          import sys
+
+          path = sys.argv[1]
+          payload = {
+              "key_id": os.environ["ASC_KEY_ID"],
+              "issuer_id": os.environ["ASC_ISSUER_ID"],
+              "key": os.environ["ASC_PRIVATE_KEY"],
+              "in_house": False,
+          }
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(payload, fh)
+          PY
+          chmod 600 "$API_KEY_JSON"
+
+          run_match() {
+            local readonly="$1"
+            local force="$2"
+            local args=(
+              bundle exec fastlane match appstore
+              --app_identifier "$CLOUDMAIL_BUNDLE_ID"
+              --git_url "$MATCH_GIT_URL"
+              --git_branch "$MATCH_GIT_BRANCH"
+              --git_basic_authorization "$MATCH_GIT_BASIC_AUTHORIZATION"
+              --team_id "$ASC_TEAM_ID"
+              --api_key_path "$API_KEY_JSON"
+              --shallow_clone true
+              --clone_branch_directly false
+              --readonly "$readonly"
+            )
+            if [[ "$force" == 'true' ]]; then
+              args+=(--force true)
+            fi
+
+            echo "Running Match: readonly=$readonly force=$force"
+            "${args[@]}"
+          }
+
+          profile_status() {
+            local valid_path=''
+            local stale_path=''
+            local stale_name=''
+            local stale_attest=''
+            local stale_apns=''
+            local profile plist app_id name attest apns
+
+            shopt -s nullglob
+            local candidates=(
+              "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision
+              "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision
+            )
+            shopt -u nullglob
+
+            for profile in "${candidates[@]}"; do
+              [[ -f "$profile" ]] || continue
+              plist="$PROFILE_SCAN_DIR/$(basename "$profile").plist"
+              if ! /usr/bin/security cms -D -i "$profile" > "$plist" 2>/dev/null; then
+                continue
+              fi
+
+              app_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$plist" 2>/dev/null || true)"
+              [[ "$app_id" == *".$CLOUDMAIL_BUNDLE_ID" ]] || continue
+
+              name="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$plist" 2>/dev/null || true)"
+              attest="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.developer.devicecheck.appattest-environment' "$plist" 2>/dev/null || true)"
+              apns="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:aps-environment' "$plist" 2>/dev/null || true)"
+
+              if [[ "$apns" == 'production' ]]; then
+                valid_path="$profile"
+                echo "VALID|$name|$attest|$apns|$profile"
+                return 0
+              fi
+
+              stale_path="$profile"
+              stale_name="$name"
+              stale_attest="$attest"
+              stale_apns="$apns"
+            done
+
+            if [[ -n "$stale_path" ]]; then
+              echo "STALE|$stale_name|${stale_attest:-missing}|${stale_apns:-missing}|$stale_path"
+              return 1
+            fi
+
+            echo 'MISSING||||'
+            return 2
+          }
+
+          verify_or_report() {
+            local status
+            set +e
+            status="$(profile_status)"
+            local rc=$?
+            set -e
+
+            IFS='|' read -r kind name attest apns path <<< "$status"
+            case "$kind" in
+              VALID)
+                echo "Provisioning profile verified: ${name:-unknown}"
+                echo "  App Attest profile entry: ${attest:-absent (allowed)}"
+                echo "  APNs: $apns"
+                echo "  Path: $path"
+                return 0
+                ;;
+              STALE)
+                echo "::warning::Installed App Store profile is stale: ${name:-unknown}"
+                echo "::warning::APNs=${apns:-missing}; App Attest profile entry=${attest:-absent (allowed)}"
+                return 1
+                ;;
+              *)
+                echo '::warning::No installed App Store provisioning profile for com.readori.mail was located.'
+                return 1
+                ;;
+            esac
+          }
+
+          # First install the existing Match assets read-only. This is the normal
+          # path and does not mutate the certificates repository.
+          run_match true false
+
+          if verify_or_report; then
+            echo 'Existing Match App Store profile is compatible with CloudMail release entitlements.'
+            exit 0
+          fi
+
+          if [[ "$SIGNING_BOOTSTRAP" != 'true' && "$AUTO_REPAIR_SIGNING" != 'true' ]]; then
+            echo '::error::Provisioning profile is stale and automatic repair is disabled.'
+            echo '::error::Rerun with auto_repair_signing=true or signing_bootstrap=true.'
+            exit 65
+          fi
+
+          echo '::notice::Refreshing ONLY the App Store provisioning profile with Match force=true.'
+
+          # A refresh writes the updated encrypted profile back to the Match
+          # repository. Verify write access only when repair is actually needed.
+          PROBE_DIR="$(mktemp -d)"
+          CERT_REPO_URL="$MATCH_GIT_URL"
+          git -c http.extraheader="AUTHORIZATION: basic $MATCH_GIT_BASIC_AUTHORIZATION"             clone --depth=1 --branch "$MATCH_GIT_BRANCH" --single-branch "$CERT_REPO_URL" "$PROBE_DIR" >/dev/null 2>&1
+          PROBE_REF="refs/heads/__cloudmail_match_repair_probe_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          if ! git -C "$PROBE_DIR"             -c http.extraheader="AUTHORIZATION: basic $MATCH_GIT_BASIC_AUTHORIZATION"             push --dry-run origin "HEAD:$PROBE_REF" >/dev/null 2>&1; then
+            rm -rf "$PROBE_DIR"
+            echo '::error::Provisioning profile repair requires write access to readori/readori-certificates.'
+            echo '::error::Give TARGET_REPO_PAT Contents: Read and write for readori/readori-certificates, then rerun.'
+            exit 78
+          fi
+          rm -rf "$PROBE_DIR"
+
+          run_match false true
+
+          if ! verify_or_report; then
+            echo '::error::A fresh App Store profile still lacks APNs=production.'
+            echo '::error::Confirm Push Notifications are enabled for Apple Developer App ID com.readori.mail, then rerun.'
+            exit 65
+          fi
+
+          echo 'Provisioning profile APNs signing repaired and verified before CloudMail Archive/TestFlight.'
+
+      - name: Build signed Archive / upload TestFlight with Fastlane Match
+        id: appstore
+        if: ${{ inputs.distribution == 'testflight' || inputs.distribution == 'both' || inputs.distribution == 'archive' }}
+        working-directory: mail-ios
+        shell: bash
+        env:
+          CI: 'true'
+          CLOUDMAIL_BUNDLE_ID: com.readori.mail
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          MATCH_GIT_URL: ${{ env.MATCH_GIT_URL }}
+          MATCH_GIT_BRANCH: ${{ env.MATCH_GIT_BRANCH }}
+          MATCH_GIT_BASIC_AUTHORIZATION: ${{ env.MATCH_GIT_BASIC_AUTHORIZATION }}
+          MATCH_READONLY: ${{ inputs.signing_bootstrap && 'false' || 'true' }}
+          MATCH_AUTO_REPAIR_STALE_PROFILE: ${{ inputs.auto_repair_signing && 'true' || 'false' }}
+          ASC_APP_ID: ${{ secrets.CFMAIL_ASC_APP_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          APNS_BUNDLE_ID: ${{ secrets.APNS_BUNDLE_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+          CLOUDMAIL_RELEASE_NOTES: ${{ inputs.release_notes }}
+        run: |
+          set -euo pipefail
+          if [[ "$DISTRIBUTION" == 'archive' ]]; then
+            bundle exec fastlane ios release_archive
+          else
+            bundle exec fastlane ios testflight
+          fi
+
+      - name: Verify signed Archive IPA
+        id: verify_archive
+        if: ${{ inputs.distribution == 'archive' }}
+        shell: bash
+        env:
+          IPA_PATH: ${{ steps.appstore.outputs.ipa_path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${IPA_PATH:-}" || ! -f "$IPA_PATH" ]]; then
+            echo "::error::Signed Archive IPA was not produced: ${IPA_PATH:-<empty>}"
+            exit 65
+          fi
+          echo "Signed Archive IPA: $IPA_PATH"
+          ls -lh "$IPA_PATH"
+
+          # The Release Archive Gate verifies build integrity against this
+          # checksum before allowing a TestFlight/App Store handoff, so the
+          # archive job must surface it as a step output, a step summary
+          # line, and a companion .sha256 file next to the artifact.
+          ARCHIVE_SHA256="$(shasum -a 256 "$IPA_PATH" | awk '{print $1}')"
+          CHECKSUM_FILE="${IPA_PATH}.sha256"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$(basename "$IPA_PATH")" > "$CHECKSUM_FILE"
+
+          echo "Archive SHA-256: $ARCHIVE_SHA256"
+          echo "archive_sha256=$ARCHIVE_SHA256" >> "$GITHUB_OUTPUT"
+          echo "checksum_path=$CHECKSUM_FILE" >> "$GITHUB_OUTPUT"
+
+          {
+            echo '### Archive integrity'
+            echo "- SHA-256: \`$ARCHIVE_SHA256\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed Archive IPA artifact
+        if: ${{ inputs.distribution == 'archive' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CloudMail-App-Store-Archive-v${{ inputs.app_version }}-b${{ env.CLOUDMAIL_BUILD_NUMBER }}
+          path: |
+            ${{ steps.appstore.outputs.ipa_path }}
+            ${{ steps.verify_archive.outputs.checksum_path }}
+          if-no-files-found: error
+          retention-days: 30
+
+      # ----------------------------------------------------------------------
+      # 6. Summary
+      # ----------------------------------------------------------------------
+      - name: Distribution summary
+        if: ${{ success() }}
+        shell: bash
+        env:
+          APPSTORE_IPA: ${{ steps.appstore.outputs.ipa_path }}
+          ARCHIVE_SHA256: ${{ steps.verify_archive.outputs.archive_sha256 }}
+        run: |
+          {
+            echo '## CloudMail iOS task completed'
+            echo
+            echo "- Mode: \`${DISTRIBUTION}\`"
+            echo "- Version: \`${CLOUDMAIL_APP_VERSION}\`"
+            echo "- Build: \`${CLOUDMAIL_BUILD_NUMBER}\`"
+            echo "- Private source: \`readori/CloudMail@${{ inputs.source_ref || 'main' }}\`"
+            echo "- Source commit: \`$(git rev-parse --short HEAD)\`"
+            if [[ "$DISTRIBUTION" == 'testflight' || "$DISTRIBUTION" == 'both' || "$DISTRIBUTION" == 'archive' ]]; then
+              echo "- Match bootstrap: \`${{ inputs.signing_bootstrap }}\`"
+            fi
+            if [[ "$DISTRIBUTION" == 'testflight' || "$DISTRIBUTION" == 'both' ]]; then
+              echo '- TestFlight: upload submitted to App Store Connect after the Release Archive Gate passed.'
+            fi
+            if [[ "$DISTRIBUTION" == 'archive' ]]; then
+              echo '- Archive: signed App Store IPA built and uploaded as a GitHub Actions artifact; TestFlight upload skipped.'
+              echo "- Archive IPA: \`${APPSTORE_IPA:-unknown}\`"
+              echo "- Archive SHA-256: \`${ARCHIVE_SHA256:-unknown}\`"
+            fi
+            if [[ "$DISTRIBUTION" == 'sideload' || "$DISTRIBUTION" == 'both' ]]; then
+              echo '- Sideload: IPA published as a prerelease in this public GitHub repository.'
+            fi
+            if [[ "$DISTRIBUTION" == 'verify' ]]; then
+              echo '- Verify: static QA, Xcode preflight, Swift contract tests and an unsigned generic-iOS Release build passed; nothing was signed, uploaded or published.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ========================================================================
+  # App Store metadata only — no binary, no screenshots
+  # ========================================================================
+  ios-metadata:
+    permissions: { contents: read }
+    name: Sync App Store Metadata
+    if: "${{ inputs.task == 'ios' && (inputs.distribution == 'appstore-metadata') }}"
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    env:
+      CLOUDMAIL_APP_VERSION: ${{ inputs.app_version }}
+      CLOUDMAIL_BUILD_NUMBER: '1'
+      CLOUDMAIL_BUNDLE_ID: com.readori.mail
+      ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+      ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+      ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+
+    steps:
+      - name: Checkout Target Private Repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: 'readori/CloudMail'
+          ref: ${{ inputs.source_ref || 'main' }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: './'
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Validate metadata inputs and secrets
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+
+          test -d mail-ios || {
+            echo '::error::Private repository checkout did not contain mail-ios/.'
+            exit 1
+          }
+
+          [[ "$CLOUDMAIL_APP_VERSION" =~ ^[0-9]+([.][0-9]+){1,2}$ ]] || {
+            echo "::error::app_version must look like 1.0 or 1.0.0: $CLOUDMAIL_APP_VERSION"
+            exit 64
+          }
+
+          for name in TARGET_REPO_PAT ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing Repository secret: $name"
+              exit 78
+            fi
+          done
+
+          echo "Private source commit: $(git rev-parse --short HEAD)"
+
+      - name: Validate subscription metadata contract
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 scripts/test_appstore_subscription_metadata.py
+
+      - name: Install pinned Fastlane
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle config set path vendor/bundle
+          bundle install --jobs 4 --retry 3
+          bundle exec fastlane --version
+
+      - name: Upload App Store metadata only
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle exec fastlane ios appstore_metadata
+
+      - name: Metadata summary
+        if: ${{ success() }}
+        shell: bash
+        run: |
+          {
+            echo '## CloudMail App Store metadata updated'
+            echo
+            echo "- App version: \`${CLOUDMAIL_APP_VERSION}\`"
+            echo "- Private source: \`readori/CloudMail@${{ inputs.source_ref || 'main' }}\`"
+            echo "- Source commit: \`$(git rev-parse --short HEAD)\`"
+            echo '- Binary uploaded: no'
+            echo '- Screenshots uploaded: no'
+            echo '- App Description: English + Simplified Chinese'
+            echo '- Standard EULA URL: present'
+            echo '- Privacy Policy URL: present'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ========================================================================
+  # 13-inch iPad App Store screenshots
+  #
+  # MailCore2 in the private project contains an x86_64 iOS Simulator slice,
+  # but not the arm64 Simulator slice required by the standard macos-15 runner.
+  # Distribution / Archive / Metadata stay on macos-15 with Xcode 26; only the
+  # Simulator screenshot mode uses GitHub's Intel runner, also with Xcode 26.
+  # ========================================================================
+  ios-screenshots:
+    name: Generate 13-inch iPad App Store screenshots
+    if: "${{ inputs.task == 'ios' && (inputs.distribution == 'ipad-screenshots') }}"
+    runs-on: macos-15-intel
+    timeout-minutes: 60
+    permissions:
+      contents: read
+
+    env:
+      RESULT_BUNDLE: /tmp/CloudMail-iPad-Screenshots.xcresult
+      DERIVED_DATA: /tmp/CloudMail-iPad-DerivedData
+      EXPORTED_ATTACHMENTS: /tmp/CloudMail-iPad-Attachments
+      SCREENSHOT_OUTPUT: /tmp/CloudMail-iPad-13-inch
+      XCODEBUILD_LOG: /tmp/CloudMail-iPad-Screenshots-xcodebuild.log
+
+    steps:
+      - name: Checkout Target Private Repository for screenshots
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: 'readori/CloudMail'
+          ref: ${{ inputs.source_ref || 'main' }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: './'
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Verify screenshot source and Intel runner
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || {
+            echo '::error::Missing Repository secret: TARGET_REPO_PAT'
+            exit 78
+          }
+
+          echo "Private source commit: $(git rev-parse --short HEAD)"
+          echo "Runner architecture: $(uname -m)"
+
+          if [[ "$(uname -m)" != "x86_64" ]]; then
+            echo "::error::Screenshot job requires macos-15-intel/x86_64, got: $(uname -m)"
+            exit 65
+          fi
+
+          test -f mail-ios/CloudMail.xcodeproj/project.pbxproj || {
+            echo '::error::mail-ios/CloudMail.xcodeproj was not found in readori/CloudMail.'
+            exit 66
+          }
+
+          test -f mail-ios/CloudMailScreenshotUITests/CloudMailScreenshotUITests.swift || {
+            echo '::error::CloudMailScreenshotUITests is missing. Commit the Demo Mode/UI screenshot test project changes first.'
+            exit 66
+          }
+
+      - name: Select Xcode 26 on Intel
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          select_xcode() {
+            local app="$1"
+            if [[ -d "$app/Contents/Developer" ]]; then
+              sudo xcode-select -s "$app/Contents/Developer"
+              echo "Selected Xcode: $app"
+              return 0
+            fi
+            return 1
+          }
+
+          select_xcode /Applications/Xcode_26.6.app || \
+          select_xcode /Applications/Xcode_26.5.app || \
+          select_xcode /Applications/Xcode_26.4.app || \
+          select_xcode /Applications/Xcode_26.3.app || \
+          select_xcode /Applications/Xcode_26.2.app || \
+          select_xcode /Applications/Xcode_26.1.1.app || \
+          select_xcode /Applications/Xcode_26.1.app || \
+          select_xcode /Applications/Xcode_26.0.1.app || \
+          select_xcode /Applications/Xcode_26.app || {
+            echo '::error::No Xcode 26 installation was found on macos-15-intel.'
+            ls -1 /Applications | grep '^Xcode' || true
+            exit 1
+          }
+
+          XCODE_VERSION="$(xcodebuild -version | awk 'NR==1 {print $2}')"
+          XCODE_MAJOR="${XCODE_VERSION%%.*}"
+          if ! [[ "$XCODE_MAJOR" =~ ^[0-9]+$ ]] || (( XCODE_MAJOR != 26 )); then
+            echo "::error::Screenshot job requires Xcode 26.x, selected: $XCODE_VERSION"
+            exit 1
+          fi
+
+          xcodebuild -version
+          echo "Simulator SDK: $(xcrun --sdk iphonesimulator --show-sdk-version)"
+          xcrun simctl list runtimes
+
+      - name: Prepare CloudMail screenshot project
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          chmod +x scripts/*.sh || true
+
+          if [[ -f scripts/generate_cfmail_app_icon.sh ]]; then
+            /bin/bash scripts/generate_cfmail_app_icon.sh
+          fi
+
+          if [[ -f scripts/test_demo_screenshot_contract.py ]]; then
+            python3 scripts/test_demo_screenshot_contract.py
+          fi
+
+          # Resolve SwiftPM under the same Xcode 26 generation used by the main
+          # distribution workflow, while keeping the Simulator host on Intel.
+          xcodebuild -resolvePackageDependencies \
+            -project CloudMail.xcodeproj \
+            -scheme CloudMail
+
+      - name: Create 13-inch iPad Simulator
+        id: simulator
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DEVICE_TYPE_ID="$(xcrun simctl list devicetypes -j | python3 -c '
+          import json, sys
+          items = json.load(sys.stdin)["devicetypes"]
+          names = [
+              "iPad Pro 13-inch (M4)",
+              "iPad Pro 13-inch (M5)",
+          ]
+          for name in names:
+              for item in items:
+                  if item.get("name") == name:
+                      print(item["identifier"])
+                      raise SystemExit(0)
+          for item in items:
+              if item.get("name", "").startswith("iPad Pro 13-inch"):
+                  print(item["identifier"])
+                  raise SystemExit(0)
+          raise SystemExit("No iPad Pro 13-inch Simulator device type is installed")
+          ')"
+
+          RUNTIME_ID="$(xcrun simctl list runtimes -j | python3 -c '
+          import json, re, sys
+          items = [
+              x for x in json.load(sys.stdin)["runtimes"]
+              if x.get("isAvailable", False)
+              and x.get("identifier", "").startswith("com.apple.CoreSimulator.SimRuntime.iOS-")
+          ]
+          if not items:
+              raise SystemExit("No available iOS Simulator runtime is installed")
+
+          def version_tuple(item):
+              raw = item.get("version", "0")
+              return tuple(int(x) for x in re.findall(r"\\d+", raw))
+
+          ios26 = [x for x in items if version_tuple(x) and version_tuple(x)[0] == 26]
+          candidates = ios26 or items
+          candidates.sort(key=version_tuple, reverse=True)
+          print(candidates[0]["identifier"])
+          ')"
+
+          SIMULATOR_NAME="CloudMail App Store Screenshot iPad ${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          UDID="$(xcrun simctl create "$SIMULATOR_NAME" "$DEVICE_TYPE_ID" "$RUNTIME_ID")"
+
+          echo "udid=$UDID" >> "$GITHUB_OUTPUT"
+          echo "SIMULATOR_UDID=$UDID" >> "$GITHUB_ENV"
+
+          echo "Simulator UDID: $UDID"
+          echo "Device type: $DEVICE_TYPE_ID"
+          echo "Runtime: $RUNTIME_ID"
+
+          xcrun simctl boot "$UDID"
+          xcrun simctl bootstatus "$UDID" -b
+
+          xcrun simctl ui "$UDID" appearance light || true
+          xcrun simctl status_bar "$UDID" override \
+            --time '9:41' \
+            --batteryState charged \
+            --batteryLevel 100 \
+            --wifiBars 3 \
+            --cellularBars 4 >/dev/null 2>&1 || true
+
+      - name: Run Demo Mode screenshot UI tests
+        working-directory: mail-ios
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf \
+            "$RESULT_BUNDLE" \
+            "$DERIVED_DATA" \
+            "$EXPORTED_ATTACHMENTS" \
+            "$SCREENSHOT_OUTPUT"
+
+          mkdir -p "$EXPORTED_ATTACHMENTS" "$SCREENSHOT_OUTPUT"
+
+          BUILD_ARCH_ARGS=(
+            "ARCHS=x86_64"
+            "ONLY_ACTIVE_ARCH=YES"
+            "EXCLUDED_ARCHS[sdk=iphonesimulator*]=arm64"
+          )
+
+          echo "Host architecture: $(uname -m)"
+          echo "Forcing iOS Simulator architecture: x86_64"
+
+          arch -x86_64 xcodebuild -showBuildSettings \
+            -project CloudMail.xcodeproj \
+            -scheme CloudMail \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            "${BUILD_ARCH_ARGS[@]}" \
+            | grep -E '^[[:space:]]+(ARCHS|CURRENT_ARCH|NATIVE_ARCH|NATIVE_ARCH_ACTUAL|ONLY_ACTIVE_ARCH|EXCLUDED_ARCHS) =' \
+            || true
+
+          set +e
+          arch -x86_64 xcodebuild test \
+            -project CloudMail.xcodeproj \
+            -scheme CloudMail \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=$SIMULATOR_UDID" \
+            -derivedDataPath "$DERIVED_DATA" \
+            -resultBundlePath "$RESULT_BUNDLE" \
+            -parallel-testing-enabled NO \
+            -only-testing:CloudMailScreenshotUITests/CloudMailScreenshotUITests/testGenerateAppStoreScreenshots \
+            "${BUILD_ARCH_ARGS[@]}" \
+            2>&1 | tee "$XCODEBUILD_LOG"
+
+          XCODE_STATUS=${PIPESTATUS[0]}
+          set -e
+
+          if [[ $XCODE_STATUS -ne 0 ]]; then
+            echo "::error::Screenshot UI test failed with xcodebuild exit code $XCODE_STATUS"
+            exit "$XCODE_STATUS"
+          fi
+
+      - name: Export and validate App Store screenshots
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          rm -rf "$EXPORTED_ATTACHMENTS" "$SCREENSHOT_OUTPUT"
+          mkdir -p "$EXPORTED_ATTACHMENTS" "$SCREENSHOT_OUTPUT"
+
+          xcrun xcresulttool export attachments \
+            --path "$RESULT_BUNDLE" \
+            --output-path "$EXPORTED_ATTACHMENTS"
+
+          python3 - "$EXPORTED_ATTACHMENTS" "$SCREENSHOT_OUTPUT" <<'PY'
+          import json
+          import re
+          import shutil
+          import sys
+          from pathlib import Path
+
+          source = Path(sys.argv[1])
+          output = Path(sys.argv[2])
+          output.mkdir(parents=True, exist_ok=True)
+
+          expected = [
+              "01_Inbox",
+              "02_Message_Detail",
+              "03_Compose",
+              "04_Settings",
+              "05_Account",
+              "06_Contacts",
+          ]
+
+          def token(value: str) -> str:
+              return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+          manifest_path = source / "manifest.json"
+          if not manifest_path.is_file():
+              raise SystemExit(
+                  f"xcresulttool exported attachments but manifest.json is missing: {manifest_path}"
+              )
+
+          with manifest_path.open("r", encoding="utf-8") as fh:
+              manifest = json.load(fh)
+
+          mappings = []
+          for test_entry in manifest if isinstance(manifest, list) else []:
+              if not isinstance(test_entry, dict):
+                  continue
+              for attachment in test_entry.get("attachments", []):
+                  if not isinstance(attachment, dict):
+                      continue
+
+                  exported_name = str(attachment.get("exportedFileName", "")).strip()
+                  suggested_name = str(
+                      attachment.get("suggestedHumanReadableName", "")
+                  ).strip()
+
+                  if not exported_name or not suggested_name:
+                      continue
+
+                  exported_path = source / exported_name
+                  if not exported_path.is_file():
+                      print(
+                          f"Warning: manifest references missing attachment: "
+                          f"{exported_name} ({suggested_name})",
+                          file=sys.stderr,
+                      )
+                      continue
+
+                  if exported_path.suffix.lower() != ".png":
+                      continue
+
+                  mappings.append((suggested_name, exported_path))
+
+          if not mappings:
+              raise SystemExit(
+                  f"No PNG attachment mappings were found in {manifest_path}"
+              )
+
+          print("Attachment mappings from manifest.json:")
+          for suggested_name, exported_path in mappings:
+              print(f"  {suggested_name} -> {exported_path.name}")
+
+          copied = {}
+          for expected_name in expected:
+              key = token(expected_name)
+              candidates = [
+                  (suggested_name, exported_path)
+                  for suggested_name, exported_path in mappings
+                  if key in token(suggested_name)
+              ]
+
+              if not candidates:
+                  continue
+
+              suggested_name, exported_path = candidates[-1]
+              target = output / f"{expected_name}.png"
+              shutil.copy2(exported_path, target)
+              copied[expected_name] = target
+              print(f"Copied {suggested_name} -> {target.name}")
+
+          missing = [name for name in expected if name not in copied]
+          if missing:
+              print(
+                  "Missing screenshots after manifest mapping: "
+                  + ", ".join(missing),
+                  file=sys.stderr,
+              )
+              print("Suggested PNG attachment names:", file=sys.stderr)
+              for suggested_name, _ in mappings:
+                  print(f"  - {suggested_name}", file=sys.stderr)
+              raise SystemExit(3)
+
+          print(f"Successfully mapped all {len(copied)} App Store screenshots.")
+          PY
+
+          EXPECTED_WIDTH=2064
+          EXPECTED_HEIGHT=2752
+          COUNT=0
+
+          shopt -s nullglob
+          screenshots=("$SCREENSHOT_OUTPUT"/*.png)
+          if [[ ${#screenshots[@]} -eq 0 ]]; then
+            echo '::error::No screenshot PNGs were exported.'
+            exit 1
+          fi
+
+          for image in "${screenshots[@]}"; do
+            WIDTH="$(sips -g pixelWidth "$image" | awk '/pixelWidth/{print $2}')"
+            HEIGHT="$(sips -g pixelHeight "$image" | awk '/pixelHeight/{print $2}')"
+
+            if [[ "$WIDTH" != "$EXPECTED_WIDTH" || "$HEIGHT" != "$EXPECTED_HEIGHT" ]]; then
+              echo "::error file=$image::Expected ${EXPECTED_WIDTH}x${EXPECTED_HEIGHT}, got ${WIDTH}x${HEIGHT}."
+              exit 1
+            fi
+
+            echo "Validated $(basename "$image"): ${WIDTH}x${HEIGHT}"
+            COUNT=$((COUNT + 1))
+          done
+
+          if [[ "$COUNT" -ne 6 ]]; then
+            echo "::error::Expected 6 screenshots, found $COUNT."
+            exit 1
+          fi
+
+          ls -lh "$SCREENSHOT_OUTPUT"/*.png
+
+      - name: Upload 13-inch iPad App Store PNGs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CloudMail-iPad-13-inch-App-Store-Screenshots
+          path: /tmp/CloudMail-iPad-13-inch/*.png
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload screenshot test result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CloudMail-iPad-Screenshot-xcresult
+          path: /tmp/CloudMail-iPad-Screenshots.xcresult
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Upload xcodebuild log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: CloudMail-iPad-Screenshot-build-log
+          path: /tmp/CloudMail-iPad-Screenshots-xcodebuild.log
+          if-no-files-found: warn
+          retention-days: 14
+
+      - name: Cleanup Simulator
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${SIMULATOR_UDID:-}" ]]; then
+            xcrun simctl shutdown "$SIMULATOR_UDID" >/dev/null 2>&1 || true
+            xcrun simctl delete "$SIMULATOR_UDID" >/dev/null 2>&1 || true
+          fi
+
+      - name: Screenshot summary
+        if: ${{ success() }}
+        shell: bash
+        run: |
+          {
+            echo '## CloudMail 13-inch iPad screenshots completed'
+            echo
+            echo "- Private source: \`readori/CloudMail@${{ inputs.source_ref || 'main' }}\`"
+            echo "- Source commit: \`$(git rev-parse --short HEAD)\`"
+            echo '- Runner: `macos-15-intel`'
+            echo '- Xcode: `26.x`'
+            echo '- Simulator architecture: `x86_64`'
+            echo '- Artifact: `CloudMail-iPad-13-inch-App-Store-Screenshots`'
+            echo '- Expected size: `2064 × 2752 px`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # task: deploy   (was cloudmail-deploy-ci.yml)
+  # ============================================================================
+
+  deploy:
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"deploy-and-migrate\",\"deploy\"]'), (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode))) }}"
+    permissions: { contents: read }
+    name: Build private CloudMail source on public runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      SOURCE_REPOSITORY: readori/CloudMail
+      SOURCE_REF: ${{ inputs.source_ref }}
+      CF_EMAIL_SENDING: ${{ inputs.cf_email_sending }}
+      TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+
+    steps:
+      - name: Validate minimal public CI credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          missing=()
+          [ -n "${TARGET_REPO_PAT:-}" ] || missing+=("TARGET_REPO_PAT")
+          [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || missing+=("CLOUDFLARE_API_TOKEN")
+          [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing public CI credentials: ${missing[*]}"
+            echo "::error::Only these deployment credentials are required in the public repository."
+            exit 1
+          fi
+
+          echo "::add-mask::$TARGET_REPO_PAT"
+          echo "::add-mask::$CLOUDFLARE_API_TOKEN"
+
+          echo "✅ Public runner mode"
+          echo "✅ Private repository Actions are not invoked"
+          echo "✅ Application secrets remain stored on Cloudflare"
+
+      - name: Checkout private CloudMail source
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SOURCE_DIR="$GITHUB_WORKSPACE/cloudmail-source"
+          rm -rf "$SOURCE_DIR"
+          mkdir -p "$SOURCE_DIR"
+
+          git -C "$SOURCE_DIR" init .
+          git -C "$SOURCE_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
+
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$TARGET_REPO_PAT" | base64 | tr -d '\r\n')"
+          git -C "$SOURCE_DIR" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH_HEADER" \
+            fetch --no-tags --prune --depth=1 origin "$SOURCE_REF"
+
+          git -C "$SOURCE_DIR" checkout --force --detach FETCH_HEAD
+          git -C "$SOURCE_DIR" remote set-url origin "https://github.com/${SOURCE_REPOSITORY}.git"
+
+          test -f "$SOURCE_DIR/mail-worker/package.json" || {
+            echo "::error::mail-worker/package.json not found in private source"
+            find "$SOURCE_DIR" -maxdepth 3 -type f | sed -n '1,160p'
+            exit 1
+          }
+
+          test -f "$SOURCE_DIR/mail-vue/package.json" || {
+            echo "::error::mail-vue/package.json not found in private source"
+            exit 1
+          }
+
+          echo "Private source commit: $(git -C "$SOURCE_DIR" rev-parse HEAD)"
+          echo "✅ Private source checkout completed without running private Actions"
+
+      - name: Set up Node.js 22 and pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ARCH="$(uname -m)"
+          case "$ARCH" in
+            x86_64) NODE_ARCH='x64' ;;
+            aarch64|arm64) NODE_ARCH='arm64' ;;
+            *) echo "::error::Unsupported runner architecture: $ARCH"; exit 1 ;;
+          esac
+
+          NODE_VERSION="22.23.2"
+          NODE_DIR="$RUNNER_TEMP/node-v${NODE_VERSION}-linux-${NODE_ARCH}"
+          ARCHIVE="node-v${NODE_VERSION}-linux-${NODE_ARCH}.tar.xz"
+
+          if [ ! -x "$NODE_DIR/bin/node" ]; then
+            cd "$RUNNER_TEMP"
+            curl --fail --silent --show-error --location \
+              "https://nodejs.org/dist/v${NODE_VERSION}/${ARCHIVE}" \
+              --output "$ARCHIVE"
+            curl --fail --silent --show-error --location \
+              "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" \
+              --output SHASUMS256.txt
+            grep "  ${ARCHIVE}$" SHASUMS256.txt | sha256sum --check --strict
+            tar -xJf "$ARCHIVE"
+          fi
+
+          echo "$NODE_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$NODE_DIR/bin:$PATH"
+
+          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@9.15.9
+          echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
+
+          export PATH="$RUNNER_TEMP/pnpm/bin:$PATH"
+          node --version
+          pnpm --version
+
+      - name: Install project dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm --dir "$GITHUB_WORKSPACE/cloudmail-source/mail-worker" install --frozen-lockfile
+          pnpm --dir "$GITHUB_WORKSPACE/cloudmail-source/mail-vue" install --frozen-lockfile
+
+      - name: Resolve existing Cloudflare Worker configuration
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          WORKER_NAME="$(python3 <<'PY'
+          import tomllib
+          from pathlib import Path
+          data = tomllib.loads(Path("wrangler.toml").read_text(encoding="utf-8"))
+          name = str(data.get("name", "")).strip()
+          if not name:
+              raise SystemExit("wrangler.toml does not define a Worker name")
+          print(name)
+          PY
+          )"
+
+          # GITHUB_ENV only affects later steps. Export it as well because
+          # the Python block below needs WORKER_NAME in this same step.
+          export WORKER_NAME
+          echo "WORKER_NAME=$WORKER_NAME" >> "$GITHUB_ENV"
+          echo "Resolved Worker name: $WORKER_NAME"
+
+          SETTINGS_JSON="$RUNNER_TEMP/cloudmail-worker-settings.json"
+          DOMAINS_JSON="$RUNNER_TEMP/cloudmail-worker-domains.json"
+
+          curl --fail --silent --show-error \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Accept: application/json" \
+            > "$SETTINGS_JSON"
+
+          curl --fail --silent --show-error \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Accept: application/json" \
+            > "$DOMAINS_JSON"
+
+          python3 - "$SETTINGS_JSON" "$DOMAINS_JSON" <<'PY'
+          import json
+          import os
+          import sys
+          from pathlib import Path
+
+          settings = json.load(open(sys.argv[1], encoding="utf-8"))
+          domains = json.load(open(sys.argv[2], encoding="utf-8"))
+
+          if not settings.get("success"):
+              raise SystemExit("::error::Unable to read existing Cloudflare Worker settings")
+
+          bindings = settings.get("result", {}).get("bindings") or []
+
+          def one(kind, name):
+              matches = [
+                  b for b in bindings
+                  if isinstance(b, dict)
+                  and b.get("type") == kind
+                  and b.get("name") == name
+              ]
+              if len(matches) != 1:
+                  raise SystemExit(
+                      f"::error::Expected exactly one existing {kind} binding named {name!r}; "
+                      f"found {len(matches)}"
+                  )
+              return matches[0]
+
+          d1 = one("d1", "db")
+          kv = one("kv_namespace", "kv")
+
+          r2_matches = [
+              b for b in bindings
+              if isinstance(b, dict)
+              and b.get("type") == "r2_bucket"
+              and b.get("name") == "r2"
+          ]
+          email_matches = [
+              b for b in bindings
+              if isinstance(b, dict)
+              and b.get("type") == "send_email"
+              and b.get("name") == "email"
+          ]
+
+          d1_id = d1.get("database_id") or d1.get("id")
+          kv_id = kv.get("namespace_id")
+
+          if not d1_id:
+              raise SystemExit("::error::Existing D1 binding db has no database_id")
+          if not kv_id:
+              raise SystemExit("::error::Existing KV binding kv has no namespace_id")
+
+          r2_bucket = ""
+          if r2_matches:
+              if len(r2_matches) != 1:
+                  raise SystemExit("::error::Multiple R2 bindings named r2 were returned")
+              r2_bucket = str(r2_matches[0].get("bucket_name") or "").strip()
+              if not r2_bucket:
+                  raise SystemExit("::error::Existing R2 binding r2 has no bucket_name")
+
+          worker_name = os.environ["WORKER_NAME"]
+          custom_domains = [
+              str(item.get("hostname") or "").strip()
+              for item in (domains.get("result") or [])
+              if isinstance(item, dict)
+              and item.get("service") == worker_name
+              and str(item.get("hostname") or "").strip()
+          ]
+
+          env_file = Path(os.environ["GITHUB_ENV"])
+          with env_file.open("a", encoding="utf-8") as fp:
+              fp.write(f"RESOLVED_D1_DATABASE_ID={d1_id}\n")
+              fp.write(f"RESOLVED_KV_NAMESPACE_ID={kv_id}\n")
+              fp.write(f"RESOLVED_R2_BUCKET_NAME={r2_bucket}\n")
+              fp.write(f"EXISTING_SEND_EMAIL={'true' if email_matches else 'false'}\n")
+              fp.write(f"EXISTING_CUSTOM_DOMAIN={custom_domains[0] if custom_domains else ''}\n")
+
+          # Secrets and dashboard vars are intentionally preserved by Cloudflare/Wrangler.
+          # Refuse to deploy if the existing Worker has an uncommon binding that this
+          # public-CI renderer does not explicitly preserve.
+          safe_types = {
+              "d1",
+              "kv_namespace",
+              "r2_bucket",
+              "send_email",
+              "secret_text",
+              "plain_text",
+              "json",
+              "ai",
+              "assets",
+              # The renderer always re-declares the CloudMail realtime hub (ws -> MailHub).
+              "durable_object_namespace",
+          }
+          unexpected = sorted({
+              str(b.get("type"))
+              for b in bindings
+              if isinstance(b, dict)
+              and b.get("type")
+              and b.get("type") not in safe_types
+          })
+          if unexpected:
+              raise SystemExit(
+                  "::error::Existing Worker has binding types that this CI refuses "
+                  "to overwrite automatically: " + ", ".join(unexpected)
+              )
+
+          preserved_vars = sorted(
+              str(b.get("name"))
+              for b in bindings
+              if isinstance(b, dict)
+              and b.get("type") in {"plain_text", "json"}
+              and b.get("name")
+          )
+
+          print("✅ Existing D1 binding discovered")
+          print("✅ Existing KV binding discovered")
+          print("✅ Existing R2 binding discovered" if r2_bucket else "ℹ️ No existing R2 binding")
+          print("✅ Existing send_email binding discovered" if email_matches else "ℹ️ No send_email binding")
+          print("✅ Existing custom domain discovered" if custom_domains else "ℹ️ No custom domain discovered")
+          if preserved_vars:
+              print("✅ Dashboard variables preserved by keep_vars=true: " + ", ".join(preserved_vars))
+          else:
+              print("ℹ️ No dashboard plain-text/JSON variables were discovered")
+          print("✅ Existing binding set is safe for public-CI preservation")
+          PY
+
+      - name: Resolve D1 database name and render deployment config
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DB_LIST_FILE="$RUNNER_TEMP/cloudmail-d1-list.json"
+          pnpm wrangler d1 list --json > "$DB_LIST_FILE"
+
+          D1_DATABASE_NAME="$(
+            python3 - "$RESOLVED_D1_DATABASE_ID" "$DB_LIST_FILE" <<'PY'
+          import json
+          import sys
+
+          wanted = sys.argv[1]
+          data = json.load(open(sys.argv[2], encoding="utf-8"))
+          for row in data:
+              candidate = row.get("uuid") or row.get("id")
+              if candidate == wanted:
+                  print(row.get("name", ""))
+                  break
+          PY
+          )"
+
+          if [ -z "$D1_DATABASE_NAME" ]; then
+            echo "::error::Unable to map the existing D1 binding to a database name"
+            exit 1
+          fi
+
+          export D1_DATABASE_NAME
+          echo "D1_DATABASE_NAME=$D1_DATABASE_NAME" >> "$GITHUB_ENV"
+          echo "Resolved D1 database name: $D1_DATABASE_NAME"
+
+          python3 <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          def q(value):
+              return json.dumps(str(value), ensure_ascii=False)
+
+          lines = [
+              f'name = {q(os.environ["WORKER_NAME"])}',
+              'main = "src/index.js"',
+              'compatibility_date = "2025-06-04"',
+              'keep_vars = true',
+              # Routes/custom domains are intentionally dashboard-managed.
+              # Cloudflare documents that omitting route/routes prevents Wrangler
+              # from overwriting dashboard-managed routes on deploy.
+              'workers_dev = false',
+              '',
+              '[observability]',
+              'enabled = true',
+              '',
+              '[[d1_databases]]',
+              'binding = "db"',
+              f'database_name = {q(os.environ["D1_DATABASE_NAME"])}',
+              f'database_id = {q(os.environ["RESOLVED_D1_DATABASE_ID"])}',
+              'migrations_dir = "migrations"',
+              '',
+              '[[kv_namespaces]]',
+              'binding = "kv"',
+              f'id = {q(os.environ["RESOLVED_KV_NAMESPACE_ID"])}',
+              '',
+          ]
+
+          r2 = os.environ.get("RESOLVED_R2_BUCKET_NAME", "").strip()
+          if r2:
+              lines.extend([
+                  '[[r2_buckets]]',
+                  'binding = "r2"',
+                  f'bucket_name = {q(r2)}',
+                  '',
+              ])
+
+          lines.extend([
+              '[ai]',
+              'binding = "ai"',
+              '',
+              '[assets]',
+              'binding = "assets"',
+              'directory = "./dist"',
+              'not_found_handling = "single-page-application"',
+              'run_worker_first = true',
+              '',
+              '[triggers]',
+              'crons = ["0 16 * * *"]',
+              '',
+              # CloudMail (upstream cloud-mail v3.6): realtime mail push hub, SQLite Durable Object.
+              # Re-declaring the same migration tag on later deploys is a no-op.
+              '[[durable_objects.bindings]]',
+              'name = "ws"',
+              'class_name = "MailHub"',
+              '',
+              '[[migrations]]',
+              'tag = "v1"',
+              'new_sqlite_classes = ["MailHub"]',
+              '',
+              # CloudMail (upstream cloud-mail v3.4.x): forward on-site mail to verified addresses.
+              '[[send_email]]',
+              'name = "forward"',
+              '',
+          ])
+
+          # CF_EMAIL_SENDING is empty for non-dispatch runs; empty means the default (true).
+          cf_email_flag = os.environ.get("CF_EMAIL_SENDING", "").strip().lower()
+          declare_cf_email = cf_email_flag not in {"false", "0", "no", "off"}
+          # Never drop an existing email binding, even when the input is turned off.
+          declare_email = declare_cf_email or os.environ.get("EXISTING_SEND_EMAIL") == "true"
+
+          if declare_email:
+              lines.extend([
+                  '[[send_email]]',
+                  'name = "email"',
+                  '',
+              ])
+
+          Path("wrangler-ci.toml").write_text("\n".join(lines), encoding="utf-8")
+          print("✅ Generated CI config from existing Cloudflare bindings")
+          if declare_email:
+              print("✅ Cloudflare Email Service binding `email` declared (outbound Email Sending)")
+              print("ℹ️ The sender domain must be onboarded under Cloudflare dashboard → Email Service → Email Sending")
+          else:
+              print("ℹ️ Cloudflare Email Service binding `email` not declared (cf_email_sending=false, no existing binding)")
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as fp:
+              fp.write(f"CF_EMAIL_BINDING_DECLARED={'yes' if declare_email else 'no'}\n")
+          PY
+
+      - name: Validate and bootstrap D1 migration prerequisites
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          TABLES_JSON="$RUNNER_TEMP/cloudmail-table-list.json"
+          TABLES_ERR="$RUNNER_TEMP/cloudmail-table-list.err"
+
+          if ! pnpm wrangler d1 execute "$D1_DATABASE_NAME" \
+            --remote \
+            --json \
+            --config wrangler-ci.toml \
+            --command="SELECT name FROM sqlite_schema WHERE type='table' ORDER BY name;" \
+            > "$TABLES_JSON" 2> "$TABLES_ERR"; then
+            echo "::error::Unable to read the current D1 table list."
+            cat "$TABLES_ERR" || true
+            cat "$TABLES_JSON" || true
+            exit 1
+          fi
+
+          BOOTSTRAP_PUSH="$(
+            python3 - "$TABLES_JSON" <<'PY'
+          import json
+          import sys
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          rows = []
+
+          def walk(value):
+              if isinstance(value, dict):
+                  if isinstance(value.get("results"), list):
+                      rows.extend(value["results"])
+                  for child in value.values():
+                      walk(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      walk(child)
+
+          walk(payload)
+
+          tables = {
+              str(row.get("name", "")).strip()
+              for row in rows
+              if isinstance(row, dict) and row.get("name")
+          }
+
+          core = {
+              "user",
+              "account",
+              "email",
+              "attachments",
+              "star",
+              "role",
+              "perm",
+              "role_perm",
+          }
+
+          missing_core = sorted(core - tables)
+
+          print("D1 tables discovered:", ", ".join(sorted(tables)), file=sys.stderr)
+
+          if missing_core:
+              print(
+                  "::error::Core CloudMail D1 tables are missing: "
+                  + ", ".join(missing_core),
+                  file=sys.stderr,
+              )
+              print(
+                  "::error::CI will not auto-create missing core mail/account tables.",
+                  file=sys.stderr,
+              )
+              raise SystemExit(2)
+
+          print("yes" if "push_subscription" not in tables else "no")
+          PY
+          )" || {
+            status=$?
+            [ "$status" -eq 2 ] && exit 1
+            echo "::error::Unable to parse D1 table list."
+            cat "$TABLES_JSON" || true
+            exit "$status"
+          }
+
+          if [ "$BOOTSTRAP_PUSH" = "yes" ]; then
+            echo "ℹ️ Legacy D1 has no push_subscription table; creating the current empty gateway-subscription table."
+
+            cat > "$RUNNER_TEMP/cloudmail-push-bootstrap.sql" <<'SQL'
+          CREATE TABLE IF NOT EXISTS push_subscription (
+            push_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            subscription_id TEXT NOT NULL,
+            push_secret TEXT NOT NULL,
+            account_ref TEXT NOT NULL DEFAULT '',
+            installation_id TEXT NOT NULL DEFAULT '',
+            preview_mode TEXT NOT NULL DEFAULT 'privateOnly',
+            sound_enabled INTEGER NOT NULL DEFAULT 1,
+            badge_enabled INTEGER NOT NULL DEFAULT 1,
+            quiet_hours_enabled INTEGER NOT NULL DEFAULT 0,
+            quiet_start_minutes INTEGER NOT NULL DEFAULT 1320,
+            quiet_end_minutes INTEGER NOT NULL DEFAULT 420,
+            time_zone TEXT NOT NULL DEFAULT 'UTC',
+            create_time TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+          );
+
+          CREATE UNIQUE INDEX IF NOT EXISTS idx_push_subscription_user_id_unique
+            ON push_subscription(user_id, subscription_id);
+
+          CREATE INDEX IF NOT EXISTS idx_push_subscription_user_created
+            ON push_subscription(user_id, create_time DESC);
+
+          CREATE INDEX IF NOT EXISTS idx_push_subscription_user_installation
+            ON push_subscription(user_id, installation_id);
+
+          CREATE INDEX IF NOT EXISTS idx_push_subscription_user_account_ref
+            ON push_subscription(user_id, account_ref);
+          SQL
+
+            if ! pnpm wrangler d1 execute "$D1_DATABASE_NAME" \
+              --remote \
+              --config wrangler-ci.toml \
+              --file "$RUNNER_TEMP/cloudmail-push-bootstrap.sql"; then
+              echo "::error::Unable to bootstrap push_subscription."
+              exit 1
+            fi
+
+            echo "✅ Empty push_subscription compatibility table created"
+          else
+            PUSH_COLUMNS_JSON="$RUNNER_TEMP/cloudmail-push-columns.json"
+            PUSH_COLUMNS_ERR="$RUNNER_TEMP/cloudmail-push-columns.err"
+
+            if ! pnpm wrangler d1 execute "$D1_DATABASE_NAME" \
+              --remote \
+              --json \
+              --config wrangler-ci.toml \
+              --command="SELECT name FROM pragma_table_info('push_subscription') ORDER BY cid;" \
+              > "$PUSH_COLUMNS_JSON" 2> "$PUSH_COLUMNS_ERR"; then
+              echo "::error::Unable to inspect push_subscription columns."
+              cat "$PUSH_COLUMNS_ERR" || true
+              cat "$PUSH_COLUMNS_JSON" || true
+              exit 1
+            fi
+
+            python3 - "$PUSH_COLUMNS_JSON" "$RUNNER_TEMP/cloudmail-push-alters.sql" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          rows = []
+
+          def walk(value):
+              if isinstance(value, dict):
+                  if isinstance(value.get("results"), list):
+                      rows.extend(value["results"])
+                  for child in value.values():
+                      walk(child)
+              elif isinstance(value, list):
+                  for child in value:
+                      walk(child)
+
+          walk(payload)
+
+          columns = {
+              str(row.get("name", "")).strip()
+              for row in rows
+              if isinstance(row, dict)
+          }
+
+          required_base = {
+              "push_id",
+              "user_id",
+              "subscription_id",
+              "push_secret",
+              "account_ref",
+              "create_time",
+          }
+
+          missing_base = sorted(required_base - columns)
+          if missing_base:
+              print(
+                  "::error::Existing push_subscription table has an incompatible base schema. Missing: "
+                  + ", ".join(missing_base)
+              )
+              raise SystemExit(1)
+
+          additions = {
+              "installation_id":
+                  "ALTER TABLE push_subscription ADD COLUMN installation_id TEXT NOT NULL DEFAULT '';",
+              "preview_mode":
+                  "ALTER TABLE push_subscription ADD COLUMN preview_mode TEXT NOT NULL DEFAULT 'privateOnly';",
+              "sound_enabled":
+                  "ALTER TABLE push_subscription ADD COLUMN sound_enabled INTEGER NOT NULL DEFAULT 1;",
+              "badge_enabled":
+                  "ALTER TABLE push_subscription ADD COLUMN badge_enabled INTEGER NOT NULL DEFAULT 1;",
+              "quiet_hours_enabled":
+                  "ALTER TABLE push_subscription ADD COLUMN quiet_hours_enabled INTEGER NOT NULL DEFAULT 0;",
+              "quiet_start_minutes":
+                  "ALTER TABLE push_subscription ADD COLUMN quiet_start_minutes INTEGER NOT NULL DEFAULT 1320;",
+              "quiet_end_minutes":
+                  "ALTER TABLE push_subscription ADD COLUMN quiet_end_minutes INTEGER NOT NULL DEFAULT 420;",
+              "time_zone":
+                  "ALTER TABLE push_subscription ADD COLUMN time_zone TEXT NOT NULL DEFAULT 'UTC';",
+          }
+
+          sql = [
+              statement
+              for name, statement in additions.items()
+              if name not in columns
+          ]
+
+          Path(sys.argv[2]).write_text("\n".join(sql), encoding="utf-8")
+
+          if sql:
+              print("Push compatibility columns to add:")
+              for name in additions:
+                  if name not in columns:
+                      print("  - " + name)
+          else:
+              print("✅ push_subscription columns already match the current compatibility contract")
+          PY
+
+            if [ -s "$RUNNER_TEMP/cloudmail-push-alters.sql" ]; then
+              if ! pnpm wrangler d1 execute "$D1_DATABASE_NAME" \
+                --remote \
+                --config wrangler-ci.toml \
+                --file "$RUNNER_TEMP/cloudmail-push-alters.sql"; then
+                echo "::error::Unable to add missing push_subscription compatibility columns."
+                exit 1
+              fi
+              echo "✅ Missing push_subscription compatibility columns added"
+            fi
+          fi
+
+          echo "✅ D1 migration prerequisites are present"
+
+      - name: Verify required Worker secrets already exist on Cloudflare
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SECRET_LIST="$RUNNER_TEMP/cloudmail-secret-list.json"
+          pnpm wrangler secret list \
+            --name "$WORKER_NAME" \
+            --config wrangler-ci.toml \
+            > "$SECRET_LIST"
+
+          python3 - "$SECRET_LIST" <<'PY'
+          import json
+          import sys
+
+          data = json.load(open(sys.argv[1], encoding="utf-8"))
+          names = {
+              str(item.get("name", "")).strip()
+              for item in data
+              if isinstance(item, dict)
+          }
+
+          required = {
+              "jwt_secret",
+              "init_secret",
+              "config_encryption_key",
+          }
+
+          missing = sorted(required - names)
+          if missing:
+              print("::error::Required application secrets are missing on the existing Cloudflare Worker:")
+              for name in missing:
+                  print(f"::error::  - {name}")
+              print("::error::Set them once in Cloudflare. They do NOT need to be copied into the public GitHub repository.")
+              raise SystemExit(1)
+
+          print("✅ Required application secrets already exist on Cloudflare")
+          print("✅ Secret values were never downloaded into GitHub Actions")
+          PY
+
+      - name: Run backend audit tests
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        run: pnpm audit:test
+
+      - name: Run frontend tests
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-vue
+        run: pnpm test
+
+      - name: Build and smoke-test frontend
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-vue
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # .env.release defines:
+          # VITE_OUT_DIR=../mail-worker/dist
+          # so the production frontend becomes the Worker's assets directory.
+          rm -rf "$GITHUB_WORKSPACE/cloudmail-source/mail-worker/dist"
+
+          pnpm run build
+
+          test -d "$GITHUB_WORKSPACE/cloudmail-source/mail-worker/dist" || {
+            echo "::error::Frontend build completed but mail-worker/dist was not created."
+            echo "::error::Expected mail-vue/.env.release to set VITE_OUT_DIR=../mail-worker/dist"
+            exit 1
+          }
+
+          test -s "$GITHUB_WORKSPACE/cloudmail-source/mail-worker/dist/index.html" || {
+            echo "::error::mail-worker/dist/index.html is missing or empty after frontend build."
+            find "$GITHUB_WORKSPACE/cloudmail-source/mail-worker/dist" -maxdepth 2 -type f -print | sed -n '1,160p'
+            exit 1
+          }
+
+          echo "✅ Frontend assets built into mail-worker/dist"
+          pnpm run e2e:smoke
+
+      - name: Validate Wrangler deployment package after frontend build
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s dist/index.html || {
+            echo "::error::Wrangler assets directory does not exist before dry-run: $(pwd)/dist"
+            exit 1
+          }
+
+          rm -rf .wrangler-dry-run
+          pnpm wrangler deploy \
+            --dry-run \
+            --config wrangler-ci.toml \
+            --outdir .wrangler-dry-run
+
+          echo "✅ Wrangler dry-run passed with frontend assets present"
+
+      - name: Capture D1 recovery point before migration
+        if: "${{ (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode) == 'deploy-and-migrate' }}"
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RECOVERY_DIR="$RUNNER_TEMP/cloudmail-d1-recovery"
+          mkdir -p "$RECOVERY_DIR"
+
+          pnpm wrangler d1 time-travel info "$D1_DATABASE_NAME" \
+            --json \
+            --config wrangler-ci.toml \
+            > "$RECOVERY_DIR/time-travel.json"
+
+          pnpm wrangler d1 export "$D1_DATABASE_NAME" \
+            --remote \
+            --skip-confirmation \
+            --output "$RECOVERY_DIR/pre-migration.sql" \
+            --config wrangler-ci.toml
+
+          test -s "$RECOVERY_DIR/time-travel.json"
+          test -s "$RECOVERY_DIR/pre-migration.sql"
+
+          echo "✅ Private runner-local D1 recovery data captured"
+          echo "✅ Database export is intentionally not uploaded as an artifact"
+
+      - name: Safely repair legacy ownership mismatches
+        if: "${{ (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode) == 'deploy-and-migrate' }}"
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat > "$RUNNER_TEMP/cloudmail-safe-repair.sql" <<'SQL'
+          -- Only deterministic ownership repairs are performed.
+          -- No account, email, or attachment row is deleted here.
+
+          UPDATE email
+          SET user_id = (
+            SELECT a.user_id
+            FROM account a
+            WHERE a.account_id = email.account_id
+          )
+          WHERE EXISTS (
+            SELECT 1
+            FROM account a
+            WHERE a.account_id = email.account_id
+              AND a.user_id <> email.user_id
+          );
+
+          UPDATE attachments
+          SET
+            account_id = (
+              SELECT e.account_id
+              FROM email e
+              WHERE e.email_id = attachments.email_id
+            ),
+            user_id = (
+              SELECT e.user_id
+              FROM email e
+              WHERE e.email_id = attachments.email_id
+            )
+          WHERE EXISTS (
+            SELECT 1
+            FROM email e
+            WHERE e.email_id = attachments.email_id
+              AND (
+                e.account_id <> attachments.account_id
+                OR e.user_id <> attachments.user_id
+              )
+          );
+
+          DELETE FROM star
+          WHERE NOT EXISTS (
+            SELECT 1 FROM email e WHERE e.email_id = star.email_id
+          );
+
+          UPDATE star
+          SET user_id = (
+            SELECT e.user_id
+            FROM email e
+            WHERE e.email_id = star.email_id
+          )
+          WHERE EXISTS (
+            SELECT 1
+            FROM email e
+            WHERE e.email_id = star.email_id
+              AND e.user_id <> star.user_id
+          );
+
+          DELETE FROM role_perm
+          WHERE NOT EXISTS (
+            SELECT 1 FROM role r WHERE r.role_id = role_perm.role_id
+          )
+          OR NOT EXISTS (
+            SELECT 1 FROM perm p WHERE p.perm_id = role_perm.perm_id
+          );
+
+          DELETE FROM push_subscription
+          WHERE NOT EXISTS (
+            SELECT 1 FROM user u WHERE u.user_id = push_subscription.user_id
+          );
+          SQL
+
+          pnpm wrangler d1 execute "$D1_DATABASE_NAME" \
+            --remote \
+            --config wrangler-ci.toml \
+            --file "$RUNNER_TEMP/cloudmail-safe-repair.sql"
+
+          echo "✅ Deterministic legacy ownership repairs completed"
+
+      - name: D1 hard-orphan integrity gate
+        if: "${{ (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode) == 'deploy-and-migrate' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          account_id = os.environ["CLOUDFLARE_ACCOUNT_ID"].strip()
+          database_id = os.environ["RESOLVED_D1_DATABASE_ID"].strip()
+          token = os.environ["CLOUDFLARE_API_TOKEN"].strip()
+
+          if not account_id or not database_id or not token:
+              raise SystemExit("::error::Missing Cloudflare account/database/token for D1 integrity query")
+
+          endpoint = (
+              f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+              f"/d1/database/{database_id}/query"
+          )
+
+          checks = [
+              (
+                  "account_without_user",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM account a
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM user u WHERE u.user_id = a.user_id
+                  )
+                  """,
+              ),
+              (
+                  "email_owner_invalid",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM email e
+                  WHERE NOT (
+                    (e.user_id = 0 AND e.account_id = 0 AND e.status IN (6, 7))
+                    OR EXISTS (
+                      SELECT 1
+                      FROM account a
+                      WHERE a.account_id = e.account_id
+                        AND a.user_id = e.user_id
+                    )
+                  )
+                  """,
+              ),
+              (
+                  "attachment_owner_mismatch",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM attachments a
+                  WHERE EXISTS (
+                    SELECT 1 FROM email e WHERE e.email_id = a.email_id
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM email e
+                    WHERE e.email_id = a.email_id
+                      AND e.account_id = a.account_id
+                      AND e.user_id = a.user_id
+                  )
+                  """,
+              ),
+              (
+                  "star_owner_invalid",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM star s
+                  WHERE NOT EXISTS (
+                    SELECT 1
+                    FROM email e
+                    WHERE e.email_id = s.email_id
+                      AND e.user_id = s.user_id
+                  )
+                  """,
+              ),
+              (
+                  "role_perm_invalid",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM role_perm rp
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM role r WHERE r.role_id = rp.role_id
+                  )
+                  OR NOT EXISTS (
+                    SELECT 1 FROM perm p WHERE p.perm_id = rp.perm_id
+                  )
+                  """,
+              ),
+              (
+                  "push_subscription_without_user",
+                  """
+                  SELECT COUNT(*) AS orphan_count
+                  FROM push_subscription ps
+                  WHERE NOT EXISTS (
+                    SELECT 1 FROM user u WHERE u.user_id = ps.user_id
+                  )
+                  """,
+              ),
+          ]
+
+          def query(label, sql):
+              payload = json.dumps({"sql": sql.strip()}).encode("utf-8")
+              request = urllib.request.Request(
+                  endpoint,
+                  data=payload,
+                  method="POST",
+                  headers={
+                      "Authorization": f"Bearer {token}",
+                      "Content-Type": "application/json",
+                      "Accept": "application/json",
+                  },
+              )
+
+              try:
+                  with urllib.request.urlopen(request, timeout=60) as response:
+                      raw = response.read().decode("utf-8", "replace")
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", "replace")
+                  print(f"::error::D1 REST query failed for {label} with HTTP {exc.code}")
+                  print(raw[:6000])
+                  raise SystemExit(1)
+              except Exception as exc:
+                  print(f"::error::D1 REST query transport failure for {label}: {exc}")
+                  raise SystemExit(1)
+
+              try:
+                  body = json.loads(raw)
+              except json.JSONDecodeError:
+                  print(f"::error::D1 REST query returned non-JSON data for {label}")
+                  print(raw[:6000])
+                  raise SystemExit(1)
+
+              if not body.get("success", False):
+                  print(f"::error::D1 REST query reported failure for {label}")
+                  for item in body.get("errors") or []:
+                      if isinstance(item, dict):
+                          print(
+                              "::error::"
+                              + str(item.get("message") or item)
+                          )
+                      else:
+                          print(f"::error::{item}")
+                  print(json.dumps(body, ensure_ascii=False)[:6000])
+                  raise SystemExit(1)
+
+              results = body.get("result") or []
+              if not results:
+                  print(f"::error::D1 REST query returned no result object for {label}")
+                  print(json.dumps(body, ensure_ascii=False)[:6000])
+                  raise SystemExit(1)
+
+              first = results[0] if isinstance(results[0], dict) else {}
+              if first.get("success") is False:
+                  print(f"::error::D1 SQL execution failed for {label}")
+                  print(json.dumps(first, ensure_ascii=False)[:6000])
+                  raise SystemExit(1)
+
+              rows = first.get("results") or []
+              if not rows or not isinstance(rows[0], dict):
+                  print(f"::error::D1 REST query returned no count row for {label}")
+                  print(json.dumps(first, ensure_ascii=False)[:6000])
+                  raise SystemExit(1)
+
+              try:
+                  return int(rows[0].get("orphan_count") or 0)
+              except Exception:
+                  print(f"::error::Invalid orphan_count returned for {label}: {rows[0]!r}")
+                  raise SystemExit(1)
+
+          bad = []
+          print("D1 integrity results:")
+          for label, sql in checks:
+              count = query(label, sql)
+              print(f"  {label}: {count}")
+              if count:
+                  bad.append((label, count))
+
+          if bad:
+              print("::error::Hard orphan rows remain. CI will not delete mail/account/attachment rows automatically.")
+              for label, count in bad:
+                  print(f"::error::{label}={count}")
+              raise SystemExit(1)
+
+          legacy_missing_parent_attachments = query(
+              "legacy_attachment_missing_parent",
+              """
+              SELECT COUNT(*) AS orphan_count
+              FROM attachments a
+              WHERE NOT EXISTS (
+                SELECT 1 FROM email e WHERE e.email_id = a.email_id
+              )
+              """,
+          )
+
+          noone_mail = query(
+              "legitimate_noone_mail",
+              """
+              SELECT COUNT(*) AS orphan_count
+              FROM email
+              WHERE user_id = 0
+                AND account_id = 0
+                AND status IN (6, 7)
+              """,
+          )
+          noone_attachments = query(
+              "legitimate_noone_attachments",
+              """
+              SELECT COUNT(*) AS orphan_count
+              FROM attachments a
+              WHERE a.user_id = 0
+                AND a.account_id = 0
+                AND EXISTS (
+                  SELECT 1
+                  FROM email e
+                  WHERE e.email_id = a.email_id
+                    AND e.user_id = 0
+                    AND e.account_id = 0
+                    AND e.status IN (6, 7)
+                )
+              """,
+          )
+
+          print(f"  legacy_attachment_missing_parent: {legacy_missing_parent_attachments}")
+          if legacy_missing_parent_attachments:
+              print(
+                  "::warning::Legacy attachment metadata with missing parent email will be preserved "
+                  "and registered in cloudmail_legacy_attachment_orphan; no attachment row is deleted."
+              )
+          print(f"  legitimate_noone_mail: {noone_mail}")
+          print(f"  legitimate_noone_attachments: {noone_attachments}")
+          print("✅ D1 integrity gate passed (legacy missing-parent attachments are preserved; future writes remain strict)")
+          PY
+
+      - name: Apply versioned D1 migrations before Worker deploy
+        if: "${{ (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode) == 'deploy-and-migrate' }}"
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm wrangler d1 migrations apply "$D1_DATABASE_NAME" \
+            --remote \
+            --config wrangler-ci.toml
+
+      - name: Verify D1 runtime schema
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          account_id = os.environ["CLOUDFLARE_ACCOUNT_ID"].strip()
+          database_id = os.environ["RESOLVED_D1_DATABASE_ID"].strip()
+          token = os.environ["CLOUDFLARE_API_TOKEN"].strip()
+
+          endpoint = (
+              f"https://api.cloudflare.com/client/v4/accounts/{account_id}"
+              f"/d1/database/{database_id}/query"
+          )
+
+          sql = "PRAGMA table_info('email');"
+          request = urllib.request.Request(
+              endpoint,
+              data=json.dumps({"sql": sql}).encode("utf-8"),
+              method="POST",
+              headers={
+                  "Authorization": f"Bearer {token}",
+                  "Content-Type": "application/json",
+                  "Accept": "application/json",
+              },
+          )
+
+          try:
+              with urllib.request.urlopen(request, timeout=60) as response:
+                  raw = response.read().decode("utf-8", "replace")
+          except urllib.error.HTTPError as exc:
+              raw = exc.read().decode("utf-8", "replace")
+              print(f"::error::Unable to inspect remote email schema: HTTP {exc.code}")
+              print(raw[:6000])
+              raise SystemExit(1)
+
+          body = json.loads(raw)
+          if not body.get("success", False):
+              print("::error::Cloudflare D1 API rejected email schema query.")
+              for item in body.get("errors") or []:
+                  if isinstance(item, dict):
+                      print("::error::" + str(item.get("message") or item))
+              print(json.dumps(body, ensure_ascii=False)[:6000])
+              raise SystemExit(1)
+
+          results = body.get("result") or []
+          if not results or not isinstance(results[0], dict):
+              raise SystemExit("::error::No D1 schema result returned for email table")
+
+          rows = results[0].get("results") or []
+          columns = {
+              str(row.get("name", "")).strip()
+              for row in rows
+              if isinstance(row, dict)
+          }
+
+          required = {
+              "email_id",
+              "account_id",
+              "user_id",
+              "subject",
+              "content",
+              "cc",
+              "bcc",
+              "recipient",
+              "message_id",
+              "unread",
+              "is_del",
+              "deleted_at",
+          }
+
+          missing = sorted(required - columns)
+          print("Remote email columns: " + ", ".join(sorted(columns)))
+
+          if missing:
+              print("::error::D1 schema is not compatible with the current Worker.")
+              print("::error::Missing columns: " + ", ".join(missing))
+              raise SystemExit(1)
+
+          print("✅ D1 runtime schema is compatible with current Worker")
+          PY
+
+      - name: Deploy Worker and frontend without re-uploading application secrets
+        id: deploy
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          pnpm wrangler deploy \
+            --config wrangler-ci.toml \
+            2>&1 | tee deploy.log
+
+          echo "✅ Worker deployed"
+          echo "✅ Existing encrypted Worker secrets were left in Cloudflare"
+
+      - name: Post-deploy health check
+        id: health
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -z "${EXISTING_CUSTOM_DOMAIN:-}" ]; then
+            echo "::warning::No existing Cloudflare Worker custom domain was discovered; skipping HTTP health check."
+            exit 0
+          fi
+
+          HEALTH_URL="https://${EXISTING_CUSTOM_DOMAIN}/api/health"
+          echo "Checking $HEALTH_URL"
+
+          for attempt in $(seq 1 12); do
+            code="$(
+              curl --silent --show-error \
+                --connect-timeout 10 \
+                --max-time 30 \
+                --output "$RUNNER_TEMP/cloudmail-health.json" \
+                --write-out '%{http_code}' \
+                "$HEALTH_URL" || printf '000'
+            )"
+
+            if [ "$code" = "200" ]; then
+              echo "✅ CloudMail health check passed"
+              cat "$RUNNER_TEMP/cloudmail-health.json" || true
+              exit 0
+            fi
+
+            echo "Health attempt $attempt/12 returned HTTP $code"
+            sleep 5
+          done
+
+          echo "::error::CloudMail post-deploy health check failed"
+          cat "$RUNNER_TEMP/cloudmail-health.json" || true
+          exit 1
+
+      - name: Roll back Worker when post-deploy health fails
+        if: ${{ failure() && steps.deploy.outcome == 'success' && steps.health.outcome == 'failure' }}
+        working-directory: ${{ github.workspace }}/cloudmail-source/mail-worker
+        shell: bash
+        run: |
+          set +e
+          pnpm wrangler rollback \
+            --config wrangler-ci.toml \
+            --message "Automatic rollback: public CI post-deploy health check failed"
+
+          status=$?
+          if [ "$status" -ne 0 ]; then
+            echo "::error::Automatic Worker rollback failed; roll back from Cloudflare Deployments."
+            exit "$status"
+          fi
+
+          echo "✅ Previous Worker version restored"
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        run: |
+          {
+            echo '## CloudMail public CI deployment'
+            echo
+            echo "- Source repository: \`readori/CloudMail\`"
+            echo "- Source ref: \`${{ inputs.source_ref }}\`"
+            echo "- Mode: \`${{ (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode) }}\`"
+            echo "- Private repository Actions used: **No**"
+            echo "- Application secret values copied to public GitHub: **No**"
+            echo "- Required public credentials: \`TARGET_REPO_PAT\`, \`CLOUDFLARE_API_TOKEN\`, \`CLOUDFLARE_ACCOUNT_ID\`"
+            echo "- Cloudflare Email Service \`email\` binding declared: **${CF_EMAIL_BINDING_DECLARED:-not rendered}**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # task: push-gateway   (was cloudmail-push-gateway-deploy.yml)
+  # ============================================================================
+  # Public-runner twin of readori/CloudMail .github/workflows/push-gateway-deploy.yml, for when
+  # private-repository Actions are unavailable. Only deployment credentials live here:
+  #   - the D1 database id is read from the existing Worker's bindings;
+  #   - APNs secrets (APNS_KEY_ID / APNS_TEAM_ID / APNS_PRIVATE_KEY) are already stored on the
+  #     Worker and survive `wrangler deploy`, so they are not re-uploaded from this repository.
+
+  push-gateway:
+    if: "${{ inputs.task == 'push-gateway' }}"
+    permissions: { contents: read }
+    name: Test and deploy cfmail-push-gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    env:
+      SOURCE_REPOSITORY: readori/CloudMail
+      SOURCE_REF: ${{ inputs.source_ref }}
+      WORKER_NAME: cfmail-push-gateway
+      TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+
+    steps:
+      - name: Validate credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          [ -n "${TARGET_REPO_PAT:-}" ] || missing+=("TARGET_REPO_PAT")
+          [ -n "${CLOUDFLARE_API_TOKEN:-}" ] || missing+=("CLOUDFLARE_API_TOKEN")
+          [ -n "${CLOUDFLARE_ACCOUNT_ID:-}" ] || missing+=("CLOUDFLARE_ACCOUNT_ID")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing credentials: ${missing[*]}"
+            exit 1
+          fi
+          echo "::add-mask::$TARGET_REPO_PAT"
+          echo "::add-mask::$CLOUDFLARE_API_TOKEN"
+
+      - name: Checkout private CloudMail source
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_DIR="$GITHUB_WORKSPACE/cloudmail-source"
+          mkdir -p "$SOURCE_DIR"
+          git -C "$SOURCE_DIR" init -q .
+          git -C "$SOURCE_DIR" remote add origin "https://github.com/${SOURCE_REPOSITORY}.git"
+          AUTH_HEADER="$(printf 'x-access-token:%s' "$TARGET_REPO_PAT" | base64 | tr -d '\r\n')"
+          git -C "$SOURCE_DIR" \
+            -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $AUTH_HEADER" \
+            fetch --no-tags --prune --depth=1 origin "$SOURCE_REF"
+          git -C "$SOURCE_DIR" checkout -q --force --detach FETCH_HEAD
+          test -f "$SOURCE_DIR/cfmail-push-gateway/package.json"
+          echo "Private source commit: $(git -C "$SOURCE_DIR" rev-parse HEAD)"
+
+      - name: Set up Node.js 22 and pnpm
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_VERSION="22.23.2"
+          ARCHIVE="node-v${NODE_VERSION}-linux-x64.tar.xz"
+          cd "$RUNNER_TEMP"
+          curl --fail --silent --show-error --location "https://nodejs.org/dist/v${NODE_VERSION}/${ARCHIVE}" --output "$ARCHIVE"
+          curl --fail --silent --show-error --location "https://nodejs.org/dist/v${NODE_VERSION}/SHASUMS256.txt" --output SHASUMS256.txt
+          grep "  ${ARCHIVE}$" SHASUMS256.txt | sha256sum --check --strict
+          tar -xJf "$ARCHIVE"
+          NODE_DIR="$RUNNER_TEMP/node-v${NODE_VERSION}-linux-x64"
+          echo "$NODE_DIR/bin" >> "$GITHUB_PATH"
+          export PATH="$NODE_DIR/bin:$PATH"
+          npm install --global --prefix "$RUNNER_TEMP/pnpm" pnpm@9.15.9
+          echo "$RUNNER_TEMP/pnpm/bin" >> "$GITHUB_PATH"
+
+      - name: Install and test
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm test
+
+      - name: Resolve existing D1 binding and render config
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          SETTINGS_JSON="$RUNNER_TEMP/gateway-settings.json"
+          curl --fail --silent --show-error \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/settings" \
+            -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+            -H "Accept: application/json" > "$SETTINGS_JSON"
+          python3 - "$SETTINGS_JSON" <<'PY'
+          import json, sys
+          from pathlib import Path
+          settings = json.load(open(sys.argv[1], encoding="utf-8"))
+          if not settings.get("success"):
+              raise SystemExit("::error::Unable to read existing gateway Worker settings")
+          bindings = settings.get("result", {}).get("bindings") or []
+          d1 = [b for b in bindings if b.get("type") == "d1" and b.get("name") == "DB"]
+          if len(d1) != 1:
+              raise SystemExit(f"::error::Expected one existing D1 binding DB, found {len(d1)}")
+          db_id = d1[0].get("database_id") or d1[0].get("id")
+          if not db_id:
+              raise SystemExit("::error::Existing D1 binding DB has no database id")
+          secrets = sorted(b.get("name") for b in bindings if b.get("type") == "secret_text")
+          for name in ("APNS_KEY_ID", "APNS_TEAM_ID", "APNS_PRIVATE_KEY"):
+              if name not in secrets:
+                  raise SystemExit(f"::error::Existing gateway Worker is missing secret {name}")
+          text = Path("wrangler.toml").read_text(encoding="utf-8")
+          if "REPLACE_WITH_D1_DATABASE_ID" not in text:
+              raise SystemExit("::error::wrangler.toml placeholder REPLACE_WITH_D1_DATABASE_ID not found")
+          Path("wrangler-ci.toml").write_text(text.replace("REPLACE_WITH_D1_DATABASE_ID", db_id), encoding="utf-8")
+          print("✅ Existing D1 binding resolved; APNs secrets present on the Worker: " + ", ".join(secrets))
+          PY
+
+      - name: Ensure retry queues
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          pnpm wrangler queues info cfmail-apns-retry >/dev/null 2>&1 || pnpm wrangler queues create cfmail-apns-retry
+          pnpm wrangler queues info cfmail-apns-dead-letter >/dev/null 2>&1 || pnpm wrangler queues create cfmail-apns-dead-letter
+
+      - name: Apply D1 migrations
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: pnpm wrangler d1 migrations apply cfmail-push-gateway --remote --config wrangler-ci.toml
+
+      - name: Deploy gateway (existing secrets are kept)
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: pnpm wrangler deploy --config wrangler-ci.toml
+
+      - name: Remove rendered config
+        if: always()
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        run: rm -f wrangler-ci.toml

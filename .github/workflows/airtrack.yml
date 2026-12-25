@@ -1,0 +1,2402 @@
+# One file for all AirTrack tasks: choose one with the input "task".
+# Merged from: airtrack-ci.yml, airtrack-testflight-info.yml, airtrack-push-state.yml, airtrack-ios.yml, airtrack-deploy.yml.
+name: AirTrack
+
+run-name: "${{ inputs.task == 'ci' && format('AirTrack CI · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack.env)' || (inputs.ref || 'main')) || inputs.task == 'testflight-info' && format('AirTrack TestFlight info · {0}', (inputs.mode == 'default' && 'show' || inputs.mode)) || inputs.task == 'push-state' && 'AirTrack push state' || inputs.task == 'ios' && format('AirTrack iOS · {0}{1}{2}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.build_number && format(' · build {0}', inputs.build_number) || '', inputs.server == 'preview' && ' · preview' || '') || inputs.task == 'deploy' && format('AirTrack deploy · {0}', github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', (inputs.mode == 'default' && 'status' || inputs.mode), (inputs.ref || 'main'))) || 'AirTrack' }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      task:
+        description: What to run
+        required: true
+        type: choice
+        options:
+          - ci
+          - testflight-info
+          - push-state
+          - ios
+          - deploy
+      ref:
+        description: "ci: Private readori/AirTrack branch, tag, or SHA | testflight-info: Private readori/airtrack branch or SHA | ios: Private readori/airtrack branch, tag, or SHA | deploy: Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector) (blank = ci main, testflight-info none, must be given, ios main, deploy main)"
+        required: false
+        type: string
+        default: ""
+      mode:
+        description: "testflight-info: show = read-only; apply = write | ios: verify = tests + simulator build + screenshots; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | deploy: all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay] | preview[-status|-shots] (default = testflight-info show, ios verify, deploy status)"
+        required: false
+        type: choice
+        options:
+          - default
+          - show
+          - apply
+          - verify
+          - profile
+          - testflight
+          - all
+          - cloudflare
+          - collector
+          - status
+          - stop
+          - swimtest
+          - swimtest-status
+          - swimtest-compare
+          - swimtest-stop
+          - swimtest-sample
+          - feed
+          - feed-status
+          - feed-stop
+          - feed-replay
+          - preview
+          - preview-status
+          - preview-shots
+        default: default
+      key:
+        description: "[push-state] RSA public key (PEM, base64 on one line)"
+        required: false
+        type: string
+        default: ""
+      version:
+        description: "[ios] Version (CFBundleShortVersionString), e.g. 0.1.0"
+        required: false
+        type: string
+        default: 0.1.0
+      build_number:
+        description: "[ios] Build number (CFBundleVersion). Empty = latest TestFlight build + 1."
+        required: false
+        type: string
+        default: ""
+      artifact_key:
+        description: "ios: verify mode only: RSA public key (PEM, base64 on one line) to encrypt screenshots to. Empty = no artifact. | deploy: swimtest-sample, preview-shots: base64 of a PEM public key. The artifact is encrypted to it."
+        required: false
+        type: string
+        default: ""
+      confirm:
+        description: "[ios] profile mode only: type WRITE"
+        required: false
+        type: string
+        default: ""
+      server:
+        description: "[ios] The service the build talks to. preview = the private preview, for internal testers."
+        required: false
+        type: choice
+        default: production
+        options:
+          - production
+          - preview
+      mirror:
+        description: "[deploy] collector / all: also send every collection to the preview (keep = as it is now)"
+        required: false
+        type: choice
+        default: keep
+        options:
+          - keep
+          - on
+          - off
+
+permissions: {}
+
+concurrency:
+  group: "${{ inputs.task == 'ci' && format('airtrack-ci-{0}', (inputs.ref || 'main') || 'request') || inputs.task == 'testflight-info' && 'airtrack-testflight-info' || inputs.task == 'push-state' && format('airtrack-push-state-{0}', github.run_id) || inputs.task == 'ios' && format('airtrack-ios-{0}', (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.task == 'deploy' && 'airtrack-deploy' || github.run_id }}"
+  cancel-in-progress: "${{ inputs.task == 'ci' }}"
+
+jobs:
+  # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
+  check:
+    if: "${{ (inputs.task == 'testflight-info' && (inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\"]'), (inputs.mode == 'default' && 'show' || inputs.mode)))) || (inputs.task == 'push-state' && (inputs.key == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)))) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - run: |
+          echo '::error::This task does not have that option, or a required field is blank. See the field descriptions.'
+          exit 64
+
+  # ============================================================================
+  # task: ci   (was airtrack-ci.yml)
+  # ============================================================================
+  # AirTrack Live CI. Public CI repository -> private source readori/AirTrack (pnpm workspaces:
+  # packages/core, apps/worker, apps/collector, apps/web). The private repo keeps no workflows.
+  #
+  #   static : typecheck, lint, web + Worker build (wrangler --dry-run), collector image build + selftest.
+  #   test   : unit and integration tests (vitest; the Worker suite runs in workerd with a local D1 and
+  #            Durable Object), algorithm replay against recorded data with precision/recall gates.
+  #   e2e    : Playwright Chromium, desktop + mobile, API and map tiles mocked.
+  #
+  # No Cloudflare or VM credential is used here; airtrack-deploy.yml deploys.
+  #
+  # Triggers: workflow_dispatch, or a push to main that changes ci-requests/airtrack.env (REF=<40-char SHA>).
+  # Never pull_request. The request file is parsed as plain KEY=VALUE text and never executed.
+  #
+  # Safety rules (public repo, public logs): GitHub-owned actions only, pinned to commit SHAs;
+  # TARGET_REPO_PAT only in the checkout step and not persisted; tool output goes to files and only
+  # summaries are printed; no Actions artifacts; private files are never printed.
+
+  ci-request:
+    if: "${{ inputs.task == 'ci' }}"
+    permissions: { contents: read }
+    env:
+      CI: "true"
+      WRANGLER_SEND_METRICS: "false"
+    name: Request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - name: Validate request and credentials
+        id: r
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ (inputs.ref || 'main') }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/airtrack.env
+        run: |
+          set -euo pipefail
+          ref="$INPUT_REF"
+          if [[ "$EVENT_NAME" == push ]]; then
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$RUNNER_TEMP/req.env"
+            ref="$(sed -n 's/^REF=//p' "$RUNNER_TEMP/req.env" | head -n 1 | tr -d '\r')"
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
+          fi
+          [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing TARGET_REPO_PAT (it needs read access to readori/AirTrack).'; exit 78; }
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  ci-verify:
+    if: "${{ inputs.task == 'ci' }}"
+    permissions: { contents: read }
+    name: ${{ matrix.part }}
+    needs: ci-request
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [static, test, e2e]
+    env:
+      CI: "true"
+      WRANGLER_SEND_METRICS: "false"
+      PART: ${{ matrix.part }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.ci-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install dependencies (no credentials in this step)
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          echo "Private source commit: $(git rev-parse --short=8 HEAD)"
+          corepack enable
+          pnpm install --frozen-lockfile --reporter=silent
+
+      - name: Run checks
+        shell: bash
+        working-directory: source
+        run: |
+          set -uo pipefail
+          fail=0
+          # check <name> <command...>: full output stays on the runner; only counts, rule names and
+          # source positions are printed.
+          check() {
+            local name="$1" log="$RUNNER_TEMP/$1.log" t=$SECONDS; shift
+            if "$@" > "$log" 2>&1; then
+              echo "$name: PASS ($((SECONDS - t))s)" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              echo "$name: FAIL ($((SECONDS - t))s)" | tee -a "$GITHUB_STEP_SUMMARY"; fail=1
+              # Where it failed and what kind of failure, never the text of a test, a message or a value.
+              sed -E 's/\x1b\[[0-9;]*m//g' "$log" | sed -nE \
+                -e 's/^(.*[^ (]+\.[cm]?[jt]sx?)\(([0-9]+),([0-9]+)\): error (TS[0-9]+).*/\1(\2,\3): \4/p' -e t \
+                -e 's/^ *(FAIL|✘|×) +([^ ]+\.[a-z]+).*/\1 \2/p' -e t \
+                -e 's/^ *❯ +([^ ]+\.[a-z]+:[0-9]+:[0-9]+).*/  at \1/p' -e t \
+                -e 's/^ *[0-9]+\) \[[a-z]+\] › ([^ ]+:[0-9]+:[0-9]+).*/failed \1/p' -e t \
+                -e 's/^(\/[^ ]+\.[cm]?[jt]sx?)$/\1/p' -e t \
+                -e 's/^ +([0-9]+):([0-9]+) +error .* ([a-z@][a-z0-9@\/-]+)$/  \1:\2 \3/p' -e t \
+                -e 's/.*(AssertionError|TimeoutError).*/\1/p' -e t \
+                -e 's/.*\[ERROR\].*/[ERROR]/p' -e t \
+                -e 's/.*(ERR_[A-Z_]+).*/\1/p' -e t \
+                -e 's/(^|.*[^0-9])([0-9]+ (failed|passed|problems?)).*/\2/p' -e t \
+                -e '/below target/p' | cut -c1-160 | head -40 || true
+            fi
+            sed -E 's/\x1b\[[0-9;]*m//g' "$log" | grep -E '^ *(Tests|Test Files) +|^ *[0-9]+ (passed|failed|skipped)|^(precision|recall|replay)[ =:]' | cut -c1-160 | tee -a "$GITHUB_STEP_SUMMARY" || true
+          }
+          image() {
+            docker build -q -t airtrack-collector:ci apps/collector \
+              && docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL \
+                 --security-opt no-new-privileges airtrack-collector:ci selftest
+          }
+          echo "### $PART" >> "$GITHUB_STEP_SUMMARY"
+          case "$PART" in
+            static)
+              check typecheck pnpm typecheck
+              check lint pnpm lint
+              check build pnpm build
+              check collector-image image
+              ;;
+            test)
+              check web-build pnpm --filter @airtrack/web build
+              check core pnpm --filter @airtrack/core test
+              check worker pnpm --filter @airtrack/worker test
+              check collector pnpm --filter @airtrack/collector test
+              check web pnpm --filter @airtrack/web test
+              check replay pnpm replay
+              ;;
+            e2e)
+              check web-build pnpm --filter @airtrack/web build
+              check chromium pnpm exec playwright install --with-deps chromium
+              check e2e pnpm exec playwright test --trace off --reporter=line
+              ;;
+          esac
+          exit $fail
+
+  # ============================================================================
+  # task: testflight-info   (was airtrack-testflight-info.yml)
+  # ============================================================================
+  # AirTrack Live: fills in the TestFlight page (test information, review contact, internal group, what to test)
+  # from the private repo's apps/ios/testflight/info.json. Needs no Mac.
+  #   show  : read-only.   apply : writes, then reads back.
+  # Submits nothing for review. Public log: states and counts only; the script prints no address, name or id.
+
+  testflight-info:
+    if: "${{ inputs.task == 'testflight-info' && !(inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\"]'), (inputs.mode == 'default' && 'show' || inputs.mode))) }}"
+    permissions: { contents: read }
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/airtrack
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: apps/ios
+      - name: Fill in
+        shell: bash
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          MODE: ${{ (inputs.mode == 'default' && 'show' || inputs.mode) }}
+        run: node source/apps/ios/tools/testflight.mjs "$MODE"
+
+  # ============================================================================
+  # task: push-state   (was airtrack-push-state.yml)
+  # ============================================================================
+  # AirTrack Live: reads which flights are registered for pushes and how the last pushes went. Read-only.
+  # This log is public and the answer says what someone is waiting for, so it is printed encrypted to the
+  # RSA public key given as input, and nothing else is printed.
+
+  push-state:
+    if: "${{ inputs.task == 'push-state' && !(inputs.key == '') }}"
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read
+        shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          KEY: ${{ inputs.key }}
+        run: |
+          set -euo pipefail
+          umask 077; cd "$RUNNER_TEMP"
+          printf '%s' "$KEY" | base64 -d > pub.pem; openssl pkey -pubin -in pub.pem -noout
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack operator token v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          code="$(curl -sS --max-time 30 -o state.json -w '%{http_code}' -H "Authorization: Bearer $token" https://air.readori.com/api/v1/admin/push)"
+          echo "status=$code"; [[ "$code" == 200 ]]
+          openssl rand -hex 32 > pass
+          openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -in state.json -out data.bin
+          openssl pkeyutl -encrypt -pubin -inkey pub.pem -in pass -out pass.bin
+          echo "PASS=$(base64 -w0 pass.bin)"; echo "DATA=$(base64 -w0 data.bin)"
+          rm -f state.json pass
+
+  # ============================================================================
+  # task: ios   (was airtrack-ios.yml)
+  # ============================================================================
+  # AirTrack iOS CI (native SwiftUI app with a widget extension, XcodeGen).
+  #
+  # Public CI repository -> private source readori/airtrack, folder apps/ios. Modeled on youxi-ios.yml.
+  #
+  # Modes:
+  #   verify     : tests of the logic package, simulator build, screenshots of the built-in made-up demo day.
+  #                No signing, no Apple credentials. Screenshots and the full build log are uploaded only when
+  #                artifact_key is given, and only encrypted to that key.
+  #   profile    : ONE-TIME setup. Registers the two bundle IDs if missing and writes their App Store profiles to
+  #                the shared Match repo with the EXISTING shared Distribution identity (never creates
+  #                certificates, never touches other apps' profiles). Needs confirm=WRITE.
+  #   testflight : Match (readonly) -> signed archive -> IPA -> altool validate -> altool upload.
+  #                server=preview builds the app for the private preview of the next version instead of the public
+  #                service: its address and its key (derived here, never printed) are built in, so such a build is
+  #                for the internal testers only.
+  #                With verify, server=preview adds screenshots of what the preview says today: they show flights,
+  #                so they are in the encrypted artifact only, and the key is taken out of the build log first.
+  #
+  # Safety rules (public repo, public logs):
+  #   - workflow_dispatch only; never pull_request. Third-party actions pinned to commit SHAs.
+  #   - private source is never printed: of a failed build only "file:line: error: message" is shown; of a failed
+  #     signing or upload only the tool's error lines, without names, teams, addresses or paths.
+  #   - the signed IPA never leaves the runner.
+  # Same pin as english-ios.yml.
+  # As in airtrack-deploy.yml.
+
+  ios:
+    if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) }}"
+    permissions: { contents: read }
+    env:
+      PRIVATE_SOURCE_PATH: "source"
+      EXPECTED_BUNDLE_ID: "com.readori.airtrack"
+      WIDGET_BUNDLE_ID: "com.readori.airtrack.widgets"
+      XCODE_MAJOR_WANTED: "26"
+      XCODEGEN_VERSION: "2.46.0"
+      XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
+      MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
+      MATCH_GIT_BRANCH: "main"
+      FASTLANE_VERSION: "2.238.0"
+      CI: "1"
+      LANG: "en_US.UTF-8"
+      MODE: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }}"
+      SOURCE_REF: "${{ (inputs.ref || 'main') }}"
+      VERSION_INPUT: "${{ inputs.version }}"
+      BUILD_NUMBER_INPUT: "${{ inputs.build_number }}"
+      SERVER: "${{ inputs.server || 'production' }}"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+    name: AirTrack iOS
+    runs-on: macos-26
+    timeout-minutes: 60
+
+    steps:
+      - name: Validate request and required secrets
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          CONFIRM: ${{ inputs.confirm }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in verify|profile|testflight) ;; *) echo "::error::Unsupported mode: $MODE"; exit 64 ;; esac
+          [[ -n "$SOURCE_REF" && "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo '::error::ref must be a branch, tag, or SHA.'; exit 64; }
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing secret TARGET_REPO_PAT.'; exit 78; }
+          [[ "$VERSION_INPUT" =~ ^(0|[1-9][0-9]{0,3})([.](0|[1-9][0-9]{0,3})){1,2}$ ]] || { echo '::error::version must look like 0.1.0'; exit 64; }
+          if [[ -n "$BUILD_NUMBER_INPUT" ]]; then
+            [[ "$BUILD_NUMBER_INPUT" =~ ^[1-9][0-9]{0,8}$ ]] || { echo '::error::build_number must be a whole number.'; exit 64; }
+          fi
+          if [[ "$MODE" == 'profile' && "$CONFIRM" != 'WRITE' ]]; then
+            echo '::error::profile mode writes to the shared Match repo: set confirm=WRITE.'; exit 64
+          fi
+          if [[ "$MODE" != 'verify' ]]; then
+            missing=0
+            for name in MATCH_PASSWORD ASC_ISSUER_ID ASC_KEY_ID ASC_PRIVATE_KEY ASC_TEAM_ID; do
+              [[ -n "${!name:-}" ]] || { echo "::error::Missing secret $name"; missing=1; }
+            done
+            (( missing == 0 )) || exit 78
+          fi
+          echo "Mode: $MODE · ref: $SOURCE_REF · version: $VERSION_INPUT · build: ${BUILD_NUMBER_INPUT:-auto}"
+
+      - name: Checkout private AirTrack source
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/airtrack
+          ref: ${{ (inputs.ref || 'main') }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: ${{ env.PRIVATE_SOURCE_PATH }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+          sparse-checkout: apps/ios
+
+      - name: Verify private source layout
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          IOS="$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH/apps/ios"
+          for f in project.yml Kit/Package.swift App Widgets Shared; do
+            [[ -e "$IOS/$f" ]] || { echo "::error::Private source is missing apps/ios/$f on this ref."; exit 66; }
+          done
+          grep -q "PRODUCT_BUNDLE_IDENTIFIER: $EXPECTED_BUNDLE_ID\$" "$IOS/project.yml" || { echo '::error::Unexpected bundle ID in project.yml'; exit 65; }
+          C="$(git -C "$IOS" rev-parse HEAD)"
+          echo "SOURCE_SHORT_SHA=${C:0:8}" >> "$GITHUB_ENV"
+          echo "IOS_DIR=$IOS" >> "$GITHUB_ENV"
+          echo "Private source: ${C:0:8}"
+
+      - name: Select Xcode 26.x
+        shell: bash
+        run: |
+          set -euo pipefail
+          XCODE_APP=''; BEST=''
+          for app in /Applications/Xcode*.app; do
+            [[ -d "$app/Contents/Developer" ]] || continue
+            case "$app" in *[Bb]eta*) continue ;; esac
+            v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            [[ "${v%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then BEST="$v"; XCODE_APP="$app"; fi
+          done
+          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - name: Install pinned XcodeGen and generate the project
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="$RUNNER_TEMP/xcodegen.zip"; DIR="$RUNNER_TEMP/xcodegen"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip" --output "$ZIP"
+          [[ "$(shasum -a 256 "$ZIP" | awk '{print $1}')" == "$XCODEGEN_SHA256" ]] || { echo '::error::XcodeGen checksum mismatch.'; exit 65; }
+          rm -rf "$DIR"; mkdir -p "$DIR"; unzip -q "$ZIP" -d "$DIR"
+          BIN="$(find "$DIR" -type f -path '*/bin/xcodegen' -print -quit)"; chmod +x "$BIN"
+          cd "$IOS_DIR"; "$BIN" --quiet
+          test -d AirTrack.xcodeproj && echo 'Project generated.'
+          # Prints only the location and text of errors, never the source lines around them: a diagnostic
+          # is "path:line:col: error: text" or a tool's own "error: text" at the start of a line, and the
+          # lines of source a compiler shows around it never start like that.
+          cat > "$RUNNER_TEMP/errors.sh" <<'SH'
+          grep -E '^(/[^:]+:[0-9]+(:[0-9]+)?: |[A-Za-z0-9_.+-]+: )?(error|fatal error): ' "$1" | sed -E "s#/[^ :']*/apps/ios/##g; s#/Users/[^/ ]+#/Users/<user>#g" | cut -c1-300 | sort -u | head -60 | while IFS= read -r l; do echo "::error::$l"; done
+          SH
+
+      - name: Test the logic package
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$IOS_DIR/Kit"
+          swift test > "$RUNNER_TEMP/kit.log" 2>&1 || { bash "$RUNNER_TEMP/errors.sh" "$RUNNER_TEMP/kit.log"; echo '::error::Package tests failed.'; exit 1; }
+          grep -E 'Executed [0-9]+ tests' "$RUNNER_TEMP/kit.log" | tail -1
+
+      - name: Build for iOS Simulator (no signing)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' }}"
+        shell: bash
+        env:
+          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
+        run: |
+          set -euo pipefail
+          cd "$IOS_DIR"
+          WHERE=(); PREVIEW_KEY=''
+          if [[ "$SERVER" == preview ]]; then
+            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
+            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+            echo "::add-mask::$PREVIEW_KEY"
+            WHERE=(AIRTRACK_SERVER="https://$PREVIEW_DOMAIN" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
+          fi
+          BUILT=0
+          xcodebuild build -project AirTrack.xcodeproj -scheme AirTrack -configuration Debug \
+            -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/dd" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO COMPILER_INDEX_STORE_ENABLE=NO \
+            MARKETING_VERSION="$VERSION_INPUT" CURRENT_PROJECT_VERSION="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}" \
+            CODE_SIGNING_ALLOWED=NO ${WHERE[@]+"${WHERE[@]}"} > "$RUNNER_TEMP/build.log" 2>&1 || BUILT=1
+          # The log goes into the artifact: without the key.
+          [[ -z "$PREVIEW_KEY" ]] || sed -i '' "s/$PREVIEW_KEY/<key>/g" "$RUNNER_TEMP/build.log"
+          [[ $BUILT == 0 ]] || { bash "$RUNNER_TEMP/errors.sh" "$RUNNER_TEMP/build.log"; echo '::error::Simulator build failed.'; exit 1; }
+          APP="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/AirTrack.app"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" == "$EXPECTED_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
+          test -d "$APP/PlugIns/AirTrackWidgets.appex" || { echo '::error::Widget extension is not embedded.'; exit 65; }
+          [[ "$(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "Simulator build OK · $(du -sh "$APP" | cut -f1) · warnings: $(grep -c ' warning: ' "$RUNNER_TEMP/build.log" || true)"
+
+      - name: Screenshots of the demo day
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/shots"; rm -rf "$OUT"; mkdir -p "$OUT"
+          UDID="$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          d=json.load(sys.stdin)["devices"]; best=None
+          for rt,l in d.items():
+              if "iOS-" not in rt: continue
+              v=tuple(int(x) for x in rt.split("iOS-")[1].split("-"))
+              for x in l:
+                  if x["name"] in ("iPhone 17 Pro","iPhone 16 Pro"):
+                      k=(v,x["name"]); best=max(best or (k,""),(k,x["udid"]))
+          print(best[1])')"
+          xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b > /dev/null
+          xcrun simctl status_bar "$UDID" override --time '16:30' --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
+          xcrun simctl install "$UDID" "$APP"
+          shot() { # name, wait, launch arguments
+            local name="$1" wait="$2"; shift 2
+            # The page of a flight has a map, which has to load first.
+            case " $* " in *" -screen flight "*|*" -screen landed "*|*" -screen route "*|*" -screen leaving "*|*" -screen private "*) wait=$((wait + 5));; esac
+            xcrun simctl launch --terminate-running-process "$UDID" "$EXPECTED_BUNDLE_ID" "$@" > /dev/null
+            sleep "$wait"
+            xcrun simctl io "$UDID" screenshot --type=png "$OUT/$name.png" > /dev/null 2>&1
+            # A crash leaves nothing running; the picture alone would show an empty home screen.
+            # Read in full first: with pipefail, grep -q closing the pipe early would count as a failure.
+            local running; running="$(xcrun simctl spawn "$UDID" launchctl list)"
+            [[ "$running" == *"UIKitApplication:$EXPECTED_BUNDLE_ID"* ]] || { echo "::error::The app is not running after screen $name."; FAILED=1; }
+          }
+          FAILED=0
+          shot warmup 8 -demo YES
+          for s in today airport hour flight pickup find search settings widgets; do shot "zh-$s" 3 -demo YES -lang zh -screen "$s"; done
+          shot zh-sky 9 -demo YES -lang zh -screen sky
+          for l in en es; do for s in today airport pickup flight widgets; do shot "$l-$s" 3 -demo YES -lang "$l" -screen "$s"; done; done
+          shot zh-today-morning 3 -demo YES -at 2026-12-22T14:10:00Z
+          shot zh-today-night 3 -demo YES -at 2026-12-23T06:40:00Z
+          for s in today airport pickup flight search settings widgets; do shot "dark-$s" 3 -demo YES -lang zh -appearance dark -screen "$s"; done
+          shot zh-sna-today 3 -demo YES -lang zh -airport SNA -units mi
+          shot zh-pickup-night 3 -demo YES -lang zh -screen pickup -at 2026-12-23T06:40:00Z
+          shot dark-sna-today 3 -demo YES -lang en -airport SNA -appearance dark
+          shot zh-sna-sky 9 -demo YES -lang zh -airport SNA -screen sky
+          shot es-settings 3 -demo YES -lang es -airport SNA -screen settings
+          # An app that follows the phone, after a walk through pages that are always dark.
+          shot follow-light-tour 13 -demo YES -lang zh -appearance phone -tour YES
+          shot follow-light-pickup 4 -demo YES -lang zh -appearance phone -screen pickup
+          xcrun simctl ui "$UDID" appearance dark; sleep 2
+          shot follow-dark-tour 13 -demo YES -lang zh -appearance phone -tour YES
+          xcrun simctl ui "$UDID" appearance light; sleep 24  # Looked at every 20 seconds.
+          xcrun simctl io "$UDID" screenshot --type=png "$OUT/follow-back-to-light.png" > /dev/null 2>&1
+          cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log.txt" || true
+          for l in zh en es; do shot "$l-out" 3 -demo YES -lang "$l" -screen out; done
+          shot dark-out 3 -demo YES -lang zh -appearance dark -screen out
+          for l in en es; do shot "$l-today-scrolled" 3 -demo YES -lang "$l" -screen today -scroll 0.2; done
+          shot dark-today-scrolled 3 -demo YES -lang zh -appearance dark -screen today -scroll 0.2
+          shot zh-private-flight 4 -demo YES -lang zh -private YES -screen private
+          for s in today pickup; do shot "zh-$s-scrolled" 3 -demo YES -lang zh -screen "$s" -scroll 0.2; done
+          shot dark-pickup-scrolled 3 -demo YES -lang zh -appearance dark -screen pickup -scroll 0.2
+          for s in aircraft sources privacy; do shot "zh-settings-$s" 3 -demo YES -lang zh -screen "settings-$s"; done
+          shot es-settings-privacy 3 -demo YES -lang es -appearance dark -screen settings-privacy
+          shot zh-settings-unasked 3 -demo YES -lang zh -screen settings -notifications unasked
+          shot dark-settings-denied 3 -demo YES -lang es -appearance dark -screen settings -notifications denied
+          shot zh-log 4 -demo YES -lang zh -screen settings-log
+          shot es-log 4 -demo YES -lang es -screen settings-log
+          shot en-logtext-dark 4 -demo YES -lang en -appearance dark -private YES -screen settings-logText
+          shot dark-sky-private 9 -demo YES -lang zh -appearance dark -private YES -screen sky
+          shot zh-sky-private 9 -demo YES -lang zh -private YES -screen sky
+          shot dark-sna-nocargo 3 -demo YES -lang zh -airport SNA -appearance dark -nocargo YES -private YES
+          for l in zh en es; do shot "$l-opening" 5 -demo YES -lang "$l" -screen opening; done
+          shot dark-opening 5 -demo YES -lang zh -appearance dark -screen opening
+          shot zh-hours 3 -demo YES -lang zh -screen today -scroll 0.8
+          shot dark-hours 3 -demo YES -lang es -appearance dark -screen today -scroll 0.8
+          shot zh-explain 5 -demo YES -lang zh -screen today -explain 人数
+          shot dark-explain 5 -demo YES -lang es -appearance dark -screen today -explain Calculado
+          shot zh-airport-scrolled 3 -demo YES -lang zh -screen airport -scroll 0.5
+          # The reminder switched on: without the server, and with notifications turned off.
+          shot zh-pickup-limited 3 -demo YES -lang zh -screen pickup -remind YES
+          shot es-pickup-denied 3 -demo YES -lang es -appearance dark -screen pickup -remind YES -notifications denied
+          shot zh-pickup-unasked 3 -demo YES -lang zh -screen pickup -remind YES -notifications unasked
+          # The map of one flight: down and at its terminal, not tracked yet, about to leave, and over the whole screen.
+          shot zh-flight-landed 3 -demo YES -lang zh -screen landed
+          shot dark-flight-landed 3 -demo YES -lang en -appearance dark -screen landed
+          shot zh-flight-route 3 -demo YES -lang zh -screen route
+          shot es-flight-leaving 3 -demo YES -lang es -screen leaving
+          shot zh-flight-map 4 -demo YES -lang zh -screen flight -map YES
+          shot dark-flight-map 4 -demo YES -lang zh -appearance dark -screen landed -map YES
+          # The numbers that follow the aircraft chosen to be shown.
+          shot zh-today-private 3 -demo YES -lang zh -private YES
+          shot zh-today-nocargo 3 -demo YES -lang zh -nocargo YES
+          shot zh-airport-seen 3 -demo YES -lang zh -screen airport -private YES -scroll 1
+          shot es-airport-seen 3 -demo YES -lang es -appearance dark -screen airport -nocargo YES -scroll 1
+          # The cruise terminals behind their tab: a morning with ships, the day after from the evening before, and switched off.
+          shot zh-ships-a 3 -demo YES -lang zh -tab ships -at 2026-12-22T17:10:00Z
+          shot zh-ships-b 3 -demo YES -lang zh -tab ships -at 2026-12-22T17:10:00Z -scroll 0.3
+          shot zh-ships-c 3 -demo YES -lang zh -tab ships -at 2026-12-22T17:10:00Z -scroll 0.6
+          shot zh-ships-d 3 -demo YES -lang zh -tab ships -at 2026-12-22T17:10:00Z -scroll 1
+          shot en-ships-a 3 -demo YES -lang en -tab ships -at 2026-12-22T19:40:00Z
+          shot en-ships-b 3 -demo YES -lang en -tab ships -at 2026-12-22T19:40:00Z -scroll 0.45
+          shot es-ships-dark-a 3 -demo YES -lang es -appearance dark -tab ships -at 2026-12-22T19:40:00Z
+          shot es-ships-dark-b 3 -demo YES -lang es -appearance dark -tab ships -at 2026-12-22T19:40:00Z -scroll 1
+          shot zh-ships-next-a 3 -demo YES -lang zh -tab ships -at 2026-12-23T04:30:00Z
+          shot zh-ships-next-b 3 -demo YES -lang zh -tab ships -at 2026-12-23T04:30:00Z -scroll 1
+          shot zh-ships-off 3 -demo YES -lang zh -noships YES -tab ships -at 2026-12-22T17:10:00Z
+          shot zh-ships-sna 3 -demo YES -lang zh -airport SNA -tab ships
+          shot zh-ships-explain 5 -demo YES -lang zh -tab ships -explain 船名
+          shot es-ships-explain 5 -demo YES -lang es -appearance dark -tab ships -scroll 1 -explain "En la terminal"
+          shot zh-settings-ships 3 -demo YES -lang zh -screen settings
+          shot en-settings-sources 3 -demo YES -lang en -appearance dark -screen settings-sources -scroll 0.6
+          # AirTrack Pro and the timetables of our own making. An app from before them shows its first page here.
+          for l in zh en es; do shot "$l-paywall" 3 -demo YES -lang "$l" -screen paywall; shot "$l-settings-pro" 4 -demo YES -lang "$l" -screen settings-pro; done
+          shot dark-paywall 3 -demo YES -lang zh -appearance dark -screen paywall
+          shot zh-today-pro 3 -demo YES -lang zh -pro YES
+          shot zh-today-pro-scrolled 3 -demo YES -lang zh -pro YES -scroll 0.2
+          shot zh-out-pro 3 -demo YES -lang zh -pro YES -screen out
+          for l in zh en es; do shot "$l-outlook" 4 -demo YES -lang "$l" -screen outlook; shot "$l-outlook-scrolled" 4 -demo YES -lang "$l" -screen outlook -scroll 0.4; done
+          shot dark-outlook 4 -demo YES -lang zh -appearance dark -screen outlook
+          for l in zh en es; do shot "$l-bur-today" 3 -demo YES -lang "$l" -airport BUR; shot "$l-bur-estimated" 4 -demo YES -lang "$l" -airport BUR -screen estimated; done
+          for s in hour flight pickup search out; do shot "zh-bur-$s" 4 -demo YES -lang zh -airport BUR -screen "$s"; done
+          shot zh-bur-settings-sources 4 -demo YES -lang zh -airport BUR -screen settings-sources
+          shot dark-bur-today 3 -demo YES -lang zh -appearance dark -airport BUR
+          # The largest text the app follows, in the language with the longest words.
+          xcrun simctl ui "$UDID" content_size accessibility-large || echo '::warning::Could not set the text size.'
+          shot es-large-paywall 3 -demo YES -lang es -screen paywall
+          shot es-large-outlook 4 -demo YES -lang es -screen outlook
+          shot es-large-bur-today 3 -demo YES -lang es -airport BUR
+          for s in today airport out pickup flight search settings; do shot "es-large-$s" 3 -demo YES -lang es -screen "$s"; done
+          shot es-large-pickup-denied 3 -demo YES -lang es -screen pickup -remind YES -notifications denied
+          shot zh-large-today 3 -demo YES -lang zh -appearance dark -screen today
+          shot es-large-hours 3 -demo YES -lang es -screen today -scroll 0.8
+          shot es-large-ships-a 3 -demo YES -lang es -tab ships -at 2026-12-22T19:40:00Z
+          shot es-large-ships-b 3 -demo YES -lang es -tab ships -at 2026-12-22T19:40:00Z -scroll 0.35
+          xcrun simctl ui "$UDID" content_size large || true
+          # The start as it moves, with the real service.
+          xcrun simctl terminate "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null 2>&1 || true
+          xcrun simctl io "$UDID" recordVideo --codec h264 --force "$OUT/opening.mov" > /dev/null 2>&1 & REC=$!
+          sleep 3; xcrun simctl launch "$UDID" "$EXPECTED_BUNDLE_ID" > /dev/null; sleep 8; kill -INT $REC; wait $REC || true
+          # Once with the real service: does it load, decode and show?
+          shot live-today 9
+          shot live-ships-a 9 -tab ships
+          shot live-ships-b 9 -tab ships -scroll 1
+          if [[ "$SERVER" == preview ]]; then
+            # What the preview says today, of every airport and of the pages that are new.
+            for a in LAX BUR LGB SNA ONT; do
+              shot "preview-$a-today" 9 -live YES -airport "$a"
+              shot "preview-$a-today-scrolled" 9 -live YES -airport "$a" -scroll 0.3
+              shot "preview-$a-today-end" 9 -live YES -airport "$a" -scroll 1
+            done
+            for a in LAX BUR; do
+              for s in hour leaving-hour out airport flight estimated landed leaving sky; do shot "preview-$a-$s" 12 -live YES -airport "$a" -screen "$s"; done
+              shot "preview-$a-hour-scrolled" 10 -live YES -airport "$a" -screen hour -scroll 0.5
+            done
+            shot preview-LAX-today-pro 9 -live YES -pro YES
+            shot preview-LAX-today-pro-scrolled 9 -live YES -pro YES -scroll 0.3
+            shot preview-LAX-out-pro 10 -live YES -pro YES -screen out
+            for l in zh en es; do shot "preview-$l-outlook" 12 -live YES -lang "$l" -screen outlook; shot "preview-$l-outlook-scrolled" 12 -live YES -lang "$l" -screen outlook -scroll 0.5; done
+            shot preview-dark-outlook 12 -live YES -appearance dark -airport SNA -screen outlook
+            shot preview-ONT-outlook-end 12 -live YES -airport ONT -screen outlook -scroll 1
+            for l in zh en es; do shot "preview-$l-paywall" 10 -live YES -lang "$l" -screen paywall; shot "preview-$l-settings-pro" 9 -live YES -lang "$l" -screen settings-pro; done
+            shot preview-settings-sources 9 -live YES -airport BUR -screen settings-sources
+            shot preview-search 9 -live YES -airport SNA -screen search
+            shot preview-en-BUR-today 9 -live YES -lang en -airport BUR
+            shot preview-es-ONT-today 9 -live YES -lang es -appearance dark -airport ONT
+            cp "$(xcrun simctl get_app_container "$UDID" "$EXPECTED_BUNDLE_ID" data)/Library/Application Support/Log/log.txt" "$OUT/app-log-preview.txt" || true
+          fi
+          rm -f "$OUT/warmup.png"
+          echo "Screenshots: $(ls "$OUT" | wc -l | xargs)"
+          exit "$FAILED"
+
+      - name: Encrypt screenshots and build log
+        if: "${{ always() && (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' && inputs.artifact_key != '' }}"
+        shell: bash
+        env:
+          ARTIFACT_KEY: ${{ inputs.artifact_key }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"; mkdir -p shots enc
+          cp build.log kit.log shots/ 2>/dev/null || true
+          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
+          openssl rand -hex 32 > pass
+          tar czf - shots | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -out enc/data.bin
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
+          rm -f pass; ls -la enc | awk '{print $5, $9}'
+
+      - name: Upload encrypted screenshots
+        if: "${{ always() && (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' && inputs.artifact_key != '' }}"
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airtrack-ios-encrypted
+          path: ${{ runner.temp }}/enc
+          retention-days: 2
+
+      - name: Install pinned fastlane
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'verify' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          # why.sh <log> [pattern]: what a signing or upload tool said went wrong. Only the tool's own error
+          # lines, with people, teams, addresses, ids and paths taken out; the rest of the log is not shown.
+          cat > "$RUNNER_TEMP/why.sh" <<'SH'
+          pat="${2:-^\[!\]|^[[:space:]]*[*][*][*] Error|(ERROR|WARNING) ITMS-|error:}"
+          perl -pe 's/\e\[[0-9;]*m//g' "$1" | grep -iE "$pat" | perl -pe '
+            s#https?://\S+#<url>#g; s#git\@\S+#<url>#g;
+            s/[\w.%+-]+\@[\w.-]+\.[A-Za-z]{2,}/<email>/g;
+            s/((?:Apple|iPhone|Mac|Developer ID|3rd Party Mac Developer) (?:Distribution|Development|Developer|Application|Installer)): [^()]*\([A-Z0-9]{10}\)/$1: <name> (<team>)/g;
+            s/\b(provider|team|user|account|developer|name)(:?\s*)(["\x27])[^"\x27]*\3/$1$2<name>/gi;
+            s/[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}/<id>/g;
+            s/\b[0-9A-Fa-f]{32,}\b/<id>/g;
+            s/\b(?=[A-Z0-9]*[0-9])(?=[A-Z0-9]*[A-Z])[A-Z0-9]{10}\b/<team>/g;
+            s#/Users/[^/\s]+#/Users/<user>#g;
+          ' | cut -c1-200 | head -12
+          SH
+          GH="$RUNNER_TEMP/fastlane-gems"; rm -rf "$GH"; mkdir -p "$GH"
+          GEM_HOME="$GH" GEM_PATH="$GH" gem install --no-document fastlane -v "$FASTLANE_VERSION" > /dev/null
+          echo "GEM_HOME=$GH" >> "$GITHUB_ENV"; echo "GEM_PATH=$GH" >> "$GITHUB_ENV"; echo "$GH/bin" >> "$GITHUB_PATH"
+
+      - name: Create ephemeral keychain and App Store Connect API key
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'verify' }}"
+        shell: bash
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_NAME="airtrack-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.keychain-db"
+          KEYCHAIN_PATH="$HOME/Library/Keychains/$KEYCHAIN_NAME"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_NAME"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_NAME"
+          LOGIN_KEYCHAIN="$(security default-keychain -d user | tr -d '"' | xargs)"
+          security default-keychain -d user -s "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" "$LOGIN_KEYCHAIN"
+          {
+            echo "ORIGINAL_DEFAULT_KEYCHAIN=$LOGIN_KEYCHAIN"
+            echo "KEYCHAIN_NAME=$KEYCHAIN_NAME"; echo "KEYCHAIN_PATH=$KEYCHAIN_PATH"
+            echo "KEYCHAIN_PASSWORD=$KEYCHAIN_PASSWORD"
+          } >> "$GITHUB_ENV"
+
+          ASC_DIR="$RUNNER_TEMP/airtrack-asc"; mkdir -p "$ASC_DIR" "$HOME/.appstoreconnect/private_keys"
+          python3 - "$ASC_DIR" <<'PY'
+          import base64, json, os, sys
+          from pathlib import Path
+          raw = os.environ['ASC_PRIVATE_KEY'].strip().replace('\\n', '\n')
+          key = raw if 'PRIVATE KEY' in raw else base64.b64decode(''.join(raw.split())).decode('utf-8').strip()
+          if 'PRIVATE KEY' not in key:
+              raise SystemExit('ASC_PRIVATE_KEY is not a .p8 key')
+          kid = os.environ['ASC_KEY_ID']
+          d = Path(sys.argv[1])
+          for p in (d / f'AuthKey_{kid}.p8', Path.home() / '.appstoreconnect' / 'private_keys' / f'AuthKey_{kid}.p8'):
+              p.write_text(key + '\n', encoding='utf-8'); os.chmod(p, 0o600)
+          (d / 'api-key.json').write_text(json.dumps({'key_id': kid, 'issuer_id': os.environ['ASC_ISSUER_ID'], 'key': key, 'in_house': False}), encoding='utf-8')
+          os.chmod(d / 'api-key.json', 0o600)
+          PY
+          echo "ASC_API_KEY_JSON=$ASC_DIR/api-key.json" >> "$GITHUB_ENV"
+          echo "ASC_P8_PATH=$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+          MATCH_AUTH="$(printf '%s:%s' 'readori' "$TARGET_REPO_PAT" | base64 | tr -d '\n')"
+          echo "::add-mask::$MATCH_AUTH"
+          echo "MATCH_AUTH=$MATCH_AUTH" >> "$GITHUB_ENV"
+
+      # ---- profile mode: one-time bundle IDs + App Store profiles ----
+      - name: Register bundle ID if missing (App Store Connect API)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'profile' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          ruby - <<'RUBY'
+          require 'spaceship'
+          require 'json'
+          k = JSON.parse(File.read(ENV.fetch('ASC_API_KEY_JSON')))
+          Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(key_id: k['key_id'], issuer_id: k['issuer_id'], key: k['key'])
+          { ENV.fetch('EXPECTED_BUNDLE_ID') => 'AirTrack', ENV.fetch('WIDGET_BUNDLE_ID') => 'AirTrack Widgets' }.each do |id, name|
+            if Spaceship::ConnectAPI::BundleId.find(id)
+              puts "Bundle ID already registered: #{id}"
+            else
+              Spaceship::ConnectAPI::BundleId.create(name: name, identifier: id, platform: 'IOS')
+              puts "Bundle ID registered: #{id}"
+            end
+          end
+          RUBY
+
+      - name: Write App Store profile to Match (existing shared Distribution identity only)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'profile' }}"
+        shell: bash
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          COMMON=(--git_url "$MATCH_GIT_URL" --git_branch "$MATCH_GIT_BRANCH" --git_basic_authorization "$MATCH_AUTH"
+                  --team_id "$ASC_TEAM_ID" --api_key_path "$ASC_API_KEY_JSON"
+                  --keychain_name "$KEYCHAIN_NAME" --keychain_password "$KEYCHAIN_PASSWORD")
+          echo 'Preflight: shared Distribution identity must already exist in Match...'
+          MATCH_READONLY=true fastlane match appstore --app_identifier "$EXPECTED_BUNDLE_ID,$WIDGET_BUNDLE_ID" \
+            --readonly true --skip_provisioning_profiles true "${COMMON[@]}" > "$RUNNER_TEMP/match-pre.log" 2>&1 \
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match-pre.log" || true; echo '::error::Match preflight failed.'; exit 65; }
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+          security find-identity -v -p codesigning "$KEYCHAIN_PATH" | grep -q 'Apple Distribution\|iPhone Distribution' \
+            || { echo '::error::No shared Distribution identity in Match; refusing to create a certificate.'; exit 78; }
+          MATCH_READONLY=false fastlane match appstore --app_identifier "$EXPECTED_BUNDLE_ID,$WIDGET_BUNDLE_ID" \
+            --readonly false --force --generate_apple_certs false --skip_confirmation true "${COMMON[@]}" > "$RUNNER_TEMP/match-write.log" 2>&1 \
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match-write.log" || true; echo '::error::Match could not write the airtrack profile.'; exit 65; }
+          echo "App Store profiles for $EXPECTED_BUNDLE_ID and $WIDGET_BUNDLE_ID written to Match: PASS"
+
+      # ---- testflight mode ----
+      - name: Install signing assets with Match (readonly)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'testflight' }}"
+        shell: bash
+        env:
+          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          MATCH_READONLY=true fastlane match appstore --app_identifier "$EXPECTED_BUNDLE_ID,$WIDGET_BUNDLE_ID" \
+            --git_url "$MATCH_GIT_URL" --git_branch "$MATCH_GIT_BRANCH" --git_basic_authorization "$MATCH_AUTH" \
+            --team_id "$ASC_TEAM_ID" --api_key_path "$ASC_API_KEY_JSON" \
+            --keychain_name "$KEYCHAIN_NAME" --keychain_password "$KEYCHAIN_PASSWORD" \
+            --shallow_clone true --clone_branch_directly true --readonly true > "$RUNNER_TEMP/match.log" 2>&1 \
+            || { bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/match.log" || true; echo '::error::Readonly Match failed. First run? Run this workflow once with mode=profile, confirm=WRITE.'; exit 65; }
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH" >/dev/null
+
+          APP_PROFILE=''; WIDGET_PROFILE=''
+          shopt -s nullglob
+          for p in "$HOME/Library/MobileDevice/Provisioning Profiles/"*.mobileprovision "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/"*.mobileprovision; do
+            pl="$RUNNER_TEMP/prof.plist"
+            security cms -D -i "$p" > "$pl" 2>/dev/null || continue
+            appid="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$pl" 2>/dev/null || true)"
+            gt="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "$pl" 2>/dev/null || echo false)"
+            name="$(/usr/libexec/PlistBuddy -c 'Print :Name' "$pl" 2>/dev/null || true)"
+            rm -f "$pl"
+            [[ "$gt" != 'true' ]] || continue
+            if [[ "$appid" == "$ASC_TEAM_ID.$EXPECTED_BUNDLE_ID" ]]; then APP_PROFILE="$name"; fi
+            if [[ "$appid" == "$ASC_TEAM_ID.$WIDGET_BUNDLE_ID" ]]; then WIDGET_PROFILE="$name"; fi
+          done
+          [[ -n "$APP_PROFILE" && -n "$WIDGET_PROFILE" ]] || { echo '::error::App Store profiles are not both installed.'; exit 65; }
+          echo "APP_PROFILE=$APP_PROFILE" >> "$GITHUB_ENV"
+          echo "WIDGET_PROFILE=$WIDGET_PROFILE" >> "$GITHUB_ENV"
+
+      - name: Resolve build number
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'testflight' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          set +e
+          OUT="$(fastlane run latest_testflight_build_number api_key_path:"$ASC_API_KEY_JSON" app_identifier:"$EXPECTED_BUNDLE_ID" version:"$VERSION_INPUT" initial_build_number:0 2>&1)"
+          st=$?
+          set -e
+          LATEST="$(printf '%s\n' "$OUT" | sed -n 's/.*Result: \([0-9][0-9]*\).*/\1/p' | tail -1)"
+          if [[ "$st" -ne 0 || -z "$LATEST" ]]; then
+            printf '%s\n' "$OUT" > "$RUNNER_TEMP/latest.log"; bash "$RUNNER_TEMP/why.sh" "$RUNNER_TEMP/latest.log" '^\[!\]|could not find app|no app|not found' | head -3 || true
+            echo '::error::Could not read TestFlight builds. Has the App been created in App Store Connect with bundle ID com.readori.airtrack?'
+            exit 1
+          fi
+          if [[ -n "$BUILD_NUMBER_INPUT" ]]; then
+            (( BUILD_NUMBER_INPUT > LATEST )) || { echo "::error::build_number $BUILD_NUMBER_INPUT must be higher than latest $LATEST for version $VERSION_INPUT."; exit 1; }
+            BN="$BUILD_NUMBER_INPUT"
+          else
+            BN=$((LATEST + 1))
+          fi
+          echo "BUILD_NUMBER=$BN" >> "$GITHUB_ENV"
+          echo "Latest TestFlight build of $VERSION_INPUT: $LATEST → this build: $BN"
+
+      - name: Build signed archive and IPA
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'testflight' }}"
+        shell: bash
+        env:
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
+        run: |
+          set -euo pipefail
+          cd "$IOS_DIR"
+          ARCHIVE="$RUNNER_TEMP/airtrack.xcarchive"; EXPORT_DIR="$RUNNER_TEMP/airtrack-export"; OPTS="$RUNNER_TEMP/airtrack-export.plist"; LOG="$RUNNER_TEMP/archive.log"
+          rm -rf "$ARCHIVE" "$EXPORT_DIR"; mkdir -p "$EXPORT_DIR"
+          # The preview's key is the one airtrack-deploy.yml gives its Worker: derived from the same seed.
+          WHERE=(); WANT_SERVER=''
+          if [[ "$SERVER" == preview ]]; then
+            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
+            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+            echo "::add-mask::$PREVIEW_KEY"
+            WANT_SERVER="https://$PREVIEW_DOMAIN"
+            WHERE=(AIRTRACK_SERVER="$WANT_SERVER" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
+          fi
+          # project.yml hands AIRTRACK_*_PROFILE to the target each belongs to.
+          xcodebuild archive -project AirTrack.xcodeproj -scheme AirTrack -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" \
+            MARKETING_VERSION="$VERSION_INPUT" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$ASC_TEAM_ID" CODE_SIGN_IDENTITY='Apple Distribution' \
+            AIRTRACK_APP_PROFILE="$APP_PROFILE" AIRTRACK_WIDGET_PROFILE="$WIDGET_PROFILE" ${WHERE[@]+"${WHERE[@]}"} > "$LOG" 2>&1 \
+            || { bash "$RUNNER_TEMP/errors.sh" "$LOG"; echo '::error::Archive failed.'; exit 1; }
+          python3 - "$OPTS" <<'PY'
+          import os, plistlib, sys
+          e = os.environ
+          plistlib.dump({
+              "method": "app-store-connect", "destination": "export", "signingStyle": "manual",
+              "signingCertificate": "Apple Distribution", "teamID": e["ASC_TEAM_ID"],
+              "provisioningProfiles": {e["EXPECTED_BUNDLE_ID"]: e["APP_PROFILE"], e["WIDGET_BUNDLE_ID"]: e["WIDGET_PROFILE"]},
+              "manageAppVersionAndBuildNumber": False, "uploadSymbols": True,
+          }, open(sys.argv[1], "wb"))
+          PY
+          xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT_DIR" -exportOptionsPlist "$OPTS" > "$LOG" 2>&1 \
+            || { bash "$RUNNER_TEMP/errors.sh" "$LOG"; echo '::error::Export failed.'; exit 1; }
+          IPA="$(find "$EXPORT_DIR" -maxdepth 1 -name '*.ipa' -print -quit)"
+          [[ -n "$IPA" ]] || { echo '::error::IPA was not exported.'; exit 65; }
+          V="$RUNNER_TEMP/airtrack-verify"; rm -rf "$V"; mkdir -p "$V"; unzip -q "$IPA" -d "$V"
+          APP="$V/Payload/AirTrack.app"; WIDGET="$APP/PlugIns/AirTrackWidgets.appex"
+          codesign --verify --deep --strict "$APP"
+          pb() { /usr/libexec/PlistBuddy -c "Print :$1" "$2/Info.plist"; }
+          [[ "$(pb CFBundleIdentifier "$APP")" == "$EXPECTED_BUNDLE_ID" && "$(pb CFBundleIdentifier "$WIDGET")" == "$WIDGET_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
+          [[ "$(pb CFBundleVersion "$APP")" == "$BUILD_NUMBER" && "$(pb CFBundleVersion "$WIDGET")" == "$BUILD_NUMBER" ]] || { echo '::error::Build number mismatch'; exit 65; }
+          for b in "$APP" "$WIDGET"; do
+            codesign -d --entitlements :- "$b" 2>/dev/null | grep -q "$EXPECTED_BUNDLE_ID.shared" || { echo '::error::The shared keychain group is missing.'; exit 65; }
+          done
+          ENT="$(codesign -d --entitlements :- "$APP" 2>/dev/null)"
+          [[ "$ENT" == *aps-environment*production* ]] || { echo '::error::The push entitlement is missing or not production.'; exit 65; }
+          [[ "$ENT" == *usernotifications.time-sensitive* ]] || { echo '::error::The time-sensitive entitlement is missing.'; exit 65; }
+          for b in "$APP" "$WIDGET"; do
+            [[ "$(plutil -extract UIDeviceFamily json -o - "$b/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
+          done
+          if ls "$APP"/demo-*.json > /dev/null 2>&1; then echo '::error::Demo data must not ship.'; exit 65; fi
+          # The service asked for, in the app and in its widgets, and a key only where it was asked for.
+          for b in "$APP" "$WIDGET"; do
+            GOT_SERVER="$(pb AirTrackServer "$b" 2>/dev/null || true)"; GOT_KEY="$(pb AirTrackPreviewKey "$b" 2>/dev/null || true)"
+            [[ "$GOT_SERVER" == "$WANT_SERVER" ]] || { echo '::error::The build does not talk to the service asked for.'; exit 65; }
+            if [[ "$SERVER" == preview ]]; then [[ "$GOT_KEY" == "$PREVIEW_KEY" ]]; else [[ -z "$GOT_KEY" ]]; fi || { echo '::error::The preview key is in the wrong kind of build.'; exit 65; }
+          done
+          echo "Service: $SERVER"
+          rm -rf "$V"
+          echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
+          echo "Signed IPA: $(du -h "$IPA" | cut -f1)"
+
+      - name: Validate and upload to TestFlight (altool)
+        if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'testflight' }}"
+        shell: bash
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          set -euo pipefail
+          for action in validate-app upload-app; do
+            LOG="$RUNNER_TEMP/altool-$action.log"
+            set +e
+            xcrun altool --$action --file "$SIGNED_IPA" --type ios --apiKey "$ASC_KEY_ID" --apiIssuer "$ASC_ISSUER_ID" > "$LOG" 2>&1
+            st=$?
+            set -e
+            if [[ "$st" -ne 0 ]] || grep -qiE '^[[:space:]]*[*]{3} Error|ERROR ITMS-' "$LOG"; then
+              MSG="$(bash "$RUNNER_TEMP/why.sh" "$LOG" '^[[:space:]]*[*][*][*] Error|(ERROR|WARNING) ITMS-|NSLocalized(Description|FailureReason)|bundle version' | sed -e 's/%/%25/g' | awk '{printf "%s%%0A", $0}')"
+              echo "::error title=altool $action failed::${MSG:-exit $st}"
+              exit 1
+            fi
+            echo "altool $action: OK"
+          done
+          echo "TestFlight upload accepted: $VERSION_INPUT ($BUILD_NUMBER)"
+
+      - name: Summary
+        if: ${{ success() }}
+        shell: bash
+        run: |
+          {
+            echo "## AirTrack iOS · $MODE"
+            [[ -n "${SOURCE_SHORT_SHA:-}" ]] && echo "- Source: \`${SOURCE_SHORT_SHA}\`"
+            [[ "$MODE" == 'testflight' ]] && echo "- TestFlight: $VERSION_INPUT (${BUILD_NUMBER:-?}) uploaded"
+            echo "- Xcode: \`$(xcodebuild -version | head -1)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup signing material
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          if [[ -n "${ORIGINAL_DEFAULT_KEYCHAIN:-}" ]]; then
+            security default-keychain -d user -s "$ORIGINAL_DEFAULT_KEYCHAIN" >/dev/null 2>&1
+            security list-keychains -d user -s "$ORIGINAL_DEFAULT_KEYCHAIN" >/dev/null 2>&1
+          fi
+          [[ -n "${KEYCHAIN_NAME:-}" ]] && security delete-keychain "$KEYCHAIN_NAME" >/dev/null 2>&1
+          rm -rf "$RUNNER_TEMP/airtrack-asc" "$RUNNER_TEMP/airtrack-export" "$RUNNER_TEMP/airtrack.xcarchive" >/dev/null 2>&1
+          rm -f "$HOME/.appstoreconnect/private_keys/"AuthKey_*.p8 >/dev/null 2>&1
+          true
+
+  # ============================================================================
+  # task: deploy   (was airtrack-deploy.yml)
+  # ============================================================================
+  # AirTrack Live deploy. Public CI repository -> private source readori/AirTrack.
+  #
+  #   all        : cloudflare, then collector.
+  #   cloudflare : build + dry-run -> domain ownership check -> find or create D1 `airtrack` -> migrations -> deploy Worker
+  #                `airtrack` (static site + API + Durable Object, https://air.readori.com) -> live checks. When a check
+  #                fails after a successful deploy, `wrangler rollback` restores the previous version
+  #                (D1 is not rolled back; migrations must stay backward compatible).
+  #                The optional repository secret AIRTRACK_AERODATABOX_KEY (timetable) is copied to the Worker.
+  #   collector  : build the ADS-B collector image for the VM's architecture -> offline selftest -> ship over
+  #                the SSH tunnel -> rotate INGEST_TOKEN (random; set as the Worker secret and given to the
+  #                container, never printed) -> (re)start container `airtrack-collector`, or the previous
+  #                image when the new one does not start -> wait until the API reports data pushed by the
+  #                collector. The previous image is kept.
+  #   status     : read-only: live API checks, container state, health and memory.
+  #
+  # To go back: run `cloudflare` with an earlier commit as ref. A manual `wrangler rollback` would also bring back
+  # the INGEST_TOKEN of that version (rotating it creates a Worker version) and lock the collector out.
+  #   stop       : removes the container `airtrack-collector` (image and volume stay).
+  #   swimtest   : a private test, shown to nobody: builds the recorder of the FAA traffic flow feed
+  #                (apps/swimtest), runs its selftest, ships it, starts the container `airtrack-swimtest` with
+  #                the five AIRTRACK_SWIM_* repository secrets and reports counts only. One container, one
+  #                consumer. When the connection is refused the container is removed at once, not retried.
+  #   swimtest-status : read-only: state, memory, the last counts and the size of the recording.
+  #   swimtest-compare : read-only for the recorder: builds and ships the image of ref and runs its comparison once in a
+  #                container of its own (the recording against the landings the site saw). Numbers only.
+  #   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
+  #   swimtest-sample : read-only: the recorded messages of about one flight in twenty-five and of the flights
+  #                that were cancelled or diverted, for writing the
+  #                reader against real messages. They leave the job only as an artifact encrypted to the public
+  #                key given as artifact_key; nothing of them is printed. The one artifact this workflow makes.
+  #   feed-replay : read-only for the recording: builds the timetable maker (apps/feed) of ref, runs its selftests,
+  #                ships it and has it read the last two days of the recording once, in a container of its own.
+  #                Prints totals per airport, and the site's own comparison of the planned times with its timetable.
+  #   feed       : the same image as the service `airtrack-feed`: it takes the recorder's place on the queue (one
+  #                consumer), reads the recording, follows the feed and sends each airport's timetable to the
+  #                preview site. Private: nothing of it is public. If it does not connect, the recorder comes back.
+  #   feed-status : read-only: state, health, memory, the last counts and totals.
+  #   feed-stop  : removes the container `airtrack-feed` (image and volume stay). `swimtest` brings the recorder back.
+  #   preview    : the next version for its testers only, beside the site and apart from it: Worker `airtrack-preview`
+  #                with a database of its own at the preview address. Every request needs the preview key, which is
+  #                derived here, set as a Worker secret and never printed; without it the answer is 401. The
+  #                timetables are what `feed` sends; aircraft positions arrive when the collector mirrors to it.
+  #   preview-status : read-only: the checks of `preview`, and how old each airport's timetable is.
+  #   preview-shots : read-only: pictures of the preview's pages in a browser, let in by the tester's link. They show
+  #                flights, so they leave this runner only encrypted to the key given as artifact_key (kept one day).
+  #
+  # mirror (collector, all): `on` has the collector send every collection to the preview as well, `off` stops
+  # that, `keep` leaves it as the running container has it. One collection, two readers: no more requests.
+  #
+  # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
+  # when that name already belongs to any other service.
+  #
+  # Triggers: workflow_dispatch, or a push to main that changes ci-requests/airtrack-deploy.env
+  # (MODE=, REF=<40-char SHA>). Never pull_request. The request file is plain text, never executed.
+  #
+  # Shared VM rules (same host and SSH route as radio-oracle.yml, youxi-rooms.yml, bookcms-crawler.yml):
+  # touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
+  # published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
+  # the steps that need them; VM host, account id, zone id and database id are masked; tool
+  # output goes to files and only allow-listed lines are printed; no artifacts but the encrypted ones of swimtest-sample
+  # and preview-shots.
+  # The private preview of the next version: its own Worker and database, every request needs its key.
+
+  deploy-request:
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
+    permissions: { contents: read }
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+    name: Request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.r.outputs.mode }}
+      ref: ${{ steps.r.outputs.ref }}
+    steps:
+      - name: Validate request
+        id: r
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ (inputs.mode == 'default' && 'status' || inputs.mode) }}
+          INPUT_REF: ${{ (inputs.ref || 'main') }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/airtrack-deploy.env
+        run: |
+          set -euo pipefail
+          mode="$INPUT_MODE"; ref="$INPUT_REF"
+          if [[ "$EVENT_NAME" == push ]]; then
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$RUNNER_TEMP/req.env"
+            val() { sed -n "s/^$1=//p" "$RUNNER_TEMP/req.env" | head -n 1 | tr -d '\r'; }
+            mode="$(val MODE)"; ref="$(val REF)"
+            [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
+          fi
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample|feed|feed-status|feed-stop|feed-replay|preview|preview-status|preview-shots)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
+          echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+  deploy-cloudflare:
+    permissions: { contents: read }
+    name: Cloudflare (${{ needs.deploy-request.outputs.mode }})
+    needs: deploy-request
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"cloudflare\",\"status\"]'), needs.deploy-request.outputs.mode)) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      MODE: ${{ needs.deploy-request.outputs.mode }}
+    outputs:
+      sha: ${{ steps.src.outputs.sha }}
+    steps:
+      - name: Checkout private source
+        if: env.MODE != 'status'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.deploy-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Node.js 22
+        if: env.MODE != 'status'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install, build and dry-run (no credentials in this step)
+        id: src
+        if: env.MODE != 'status'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --short=12 HEAD)"
+          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+          # The collector of mode=all is built from this very commit, also when ref is a branch that moves.
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "source=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          corepack enable
+          pnpm install --frozen-lockfile --reporter=silent
+          pnpm --filter @airtrack/web build > "$RUNNER_TEMP/web.log" 2>&1 || { echo '::error::web build failed'; exit 1; }
+          cd apps/worker
+          pnpm exec wrangler deploy --env production --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
+            echo '::error::wrangler dry-run failed'; { grep -oE 'ERR_[A-Z_]+|code: [0-9]+' "$RUNNER_TEMP/dry.log" || true; } | sort -u | head; exit 1; }
+          echo 'build=ok dry_run=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check that the domain is free or already ours
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # Both as repository secrets: a variable would be printed in the header of every step of this public log.
+          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials (CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID must be repository secrets).'; exit 78; }
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"); cf=https://api.cloudflare.com/client/v4
+          curl -sS --max-time 30 "${auth[@]}" "$cf/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains?hostname=$PUBLIC_DOMAIN" > "$RUNNER_TEMP/dom.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/dom.json")" == true ]] || { echo '::error::Could not read Worker domains.'; exit 1; }
+          owner="$(jq -r --arg h "$PUBLIC_DOMAIN" '[.result[] | select(.hostname == $h)][0].service // empty' "$RUNNER_TEMP/dom.json")"
+          if [[ "$owner" == "$WORKER_NAME" ]]; then echo 'domain=ours' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          [[ -z "$owner" ]] || { echo '::error::The domain is attached to another Worker.'; exit 1; }
+          zone="$(curl -sS --max-time 30 "${auth[@]}" "$cf/zones?name=$ZONE_NAME" | jq -r '.result[0].id // empty')"
+          [[ -n "$zone" ]] || { echo '::error::Zone not found.'; exit 1; }
+          echo "::add-mask::$zone"
+          curl -sS --max-time 30 "${auth[@]}" "$cf/zones/$zone/dns_records?name=$PUBLIC_DOMAIN" > "$RUNNER_TEMP/dns.json"
+          if [[ "$(jq -r '.success' "$RUNNER_TEMP/dns.json")" == true ]]; then
+            n="$(jq -r '.result | length' "$RUNNER_TEMP/dns.json")"
+          else
+            # Token without DNS read: public DNS decides (NXDOMAIN = free).
+            [[ "$(curl -sS -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$PUBLIC_DOMAIN&type=A" | jq -r .Status)" == 3 ]] && n=0 || n=1
+          fi
+          [[ "$n" == 0 ]] || { echo '::error::The domain already has a DNS record that is not ours.'; exit 1; }
+          echo 'domain=free' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Optional: without the repository secret the site simply has no timetable.
+      # Before the deploy, so that a rollback still goes to the previous code.
+      - name: Set the timetable key on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SCHEDULE_API_KEY: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          key="$(printf '%s' "$SCHEDULE_API_KEY" | tr -d '[:space:]')"
+          [[ -n "$key" ]] || { echo 'timetable_key=not configured' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          echo "::add-mask::$key"
+          umask 077
+          key="$key" jq -n '{name:"SCHEDULE_API_KEY", text:env.key, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+            --data @"$RUNNER_TEMP/secret.json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the timetable key'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'timetable_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The team's APNs key, shared with the other apps (owner 2026-12-23). Without it the app reminds locally.
+      - name: Set the push key on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          APNS_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$APNS_KEY" && -n "$APNS_KEY_ID" && -n "$APNS_TEAM_ID" ]] || { echo 'push_key=not configured' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; }
+          umask 077
+          for name in APNS_KEY APNS_KEY_ID APNS_TEAM_ID; do
+            name="$name" text="${!name}" jq -n '{name:env.name, text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+              --data @"$RUNNER_TEMP/secret.json" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+            rm -f "$RUNNER_TEMP/secret.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the push key'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+            rm -f "$RUNNER_TEMP/put.json"
+          done
+          echo 'push_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # Opens /api/v1/admin/* to airtrack-push-state.yml, which derives the same token.
+      - name: Set the operator token on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SEED" ]] || { echo 'operator_token=not configured'; exit 0; }
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack operator token v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          umask 077
+          text="$token" jq -n '{name:"ADMIN_TOKEN", text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+            --data @"$RUNNER_TEMP/secret.json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the operator token'; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'operator_token=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: D1 (find or create, migrate) and deploy
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          redact() { sed -E 's/\x1b\[[0-9;]*m//g; s/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
+          errors() { { grep -E '\[ERROR\]|\[code: [0-9]+\]|code: [0-9]+|SQLITE_[A-Z_]+' "$1" || echo 'no error line found'; } | redact | cut -c1-220 | head -20; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          find_db() {
+            curl -sS --max-time 30 "${auth[@]}" "$api/d1/database?name=$D1_NAME&per_page=50" > "$RUNNER_TEMP/d1.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1.json")" == true ]] || { echo '::error::Could not list D1 databases.' >&2; return 1; }
+            jq -r --arg n "$D1_NAME" '[.result[] | select(.name == $n)][0].uuid // empty' "$RUNNER_TEMP/d1.json"
+          }
+          id="$(find_db)"; how=exists
+          if [[ -z "$id" ]]; then
+            curl -sS --max-time 30 -X POST "${auth[@]}" -H 'Content-Type: application/json' --data "{\"name\":\"$D1_NAME\"}" \
+              "$api/d1/database" > "$RUNNER_TEMP/d1c.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1c.json")" == true ]] || { echo '::error::Could not create the D1 database.'; jq -r '.errors[]?.code' "$RUNNER_TEMP/d1c.json" | head -3; exit 1; }
+            id="$(find_db)"; how=created
+          fi
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::Unexpected D1 database id.'; exit 1; }
+          echo "::add-mask::$id"
+          echo "d1=$how" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "$D1_PLACEHOLDER" wrangler.jsonc || { echo '::error::wrangler.jsonc has no D1 placeholder id'; exit 1; }
+          sed -i "s/$D1_PLACEHOLDER/$id/g" wrangler.jsonc
+
+          log="$RUNNER_TEMP/migrate.log"
+          pnpm exec wrangler d1 migrations apply DB --env production --remote > "$log" 2>&1 || { echo '::error::D1 migrations failed'; errors "$log"; exit 1; }
+          echo 'migrations=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+          log="$RUNNER_TEMP/deploy.log"
+          pnpm exec wrangler deploy --env production --var "APP_VERSION:$SOURCE_SHA" > "$log" 2>&1 || { echo '::error::deploy failed'; errors "$log"; exit 1; }
+          { grep -E 'Total Upload|Uploaded|Deployed' "$log" || true; } | redact | cut -c1-160
+          echo 'deploy=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'DEPLOYED=yes' >> "$GITHUB_ENV"
+
+      - name: Live checks
+        id: live
+        shell: bash
+        run: |
+          set -uo pipefail
+          SITE_URL="https://$PUBLIC_DOMAIN"
+          # A brand-new custom domain needs a few minutes for DNS and its certificate.
+          for i in $(seq 1 30); do [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL/" || true)" == 200 ]] && break; sleep 10; done
+          fail=0
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 "$SITE_URL$1" || echo 000; }
+          for p in / /about/data /api/v1/status /api/v1/airports/LAX/aircraft /api/v1/airports/LAX/summary; do
+            c=000
+            for i in 1 2 3 4 5 6; do c="$(code "$p")"; [[ "$c" == 200 ]] && break; sleep 8; done
+            say "GET $p -> $c"; [[ "$c" == 200 ]] || fail=1
+          done
+          c="$(code /api/v1/nope)"; say "GET unknown api path -> $c"; [[ "$c" == 404 ]] || fail=1
+          c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H 'Content-Type: application/json' --data '{}' "$SITE_URL/api/v1/ingest/LAX" || echo 000)"
+          say "anonymous ingest -> $c"; [[ "$c" == 401 || "$c" == 404 ]] || fail=1
+          code / > /dev/null
+          grep -qi '^x-robots-tag:.*noindex' "$RUNNER_TEMP/head" && say 'noindex=yes' || { say 'noindex=no'; fail=1; }
+          grep -qi '^content-security-policy:' "$RUNNER_TEMP/head" && say 'csp=yes' || { say 'csp=no'; fail=1; }
+          code /api/v1/airports/LAX/health > /dev/null
+          say "$(jq -r '"version=\(.data.version) source=\(.data.sourceStatus) via=\(.data.lastIngestVia) last_success=\(.data.lastSuccessAt)"' "$RUNNER_TEMP/body" 2>/dev/null || echo 'health=unreadable')"
+          if [[ "${DEPLOYED:-no}" == yes ]]; then
+            v=''
+            for i in 1 2 3 4 5 6; do code /api/v1/airports/LAX/health > /dev/null; v="$(jq -r '.data.version // empty' "$RUNNER_TEMP/body" 2>/dev/null)"; [[ "$v" == "$SOURCE_SHA" ]] && break; sleep 10; done
+            [[ "$v" == "$SOURCE_SHA" ]] && say 'serves_this_build=yes' || { say 'serves_this_build=no'; fail=1; }
+          fi
+          [[ $fail == 0 ]] || { echo '::error::live checks failed'; exit 1; }
+
+      - name: Roll back a deploy whose checks failed
+        if: failure() && steps.live.conclusion == 'failure' && env.DEPLOYED == 'yes'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          pnpm exec wrangler rollback --env production --yes --message 'automatic: live checks failed' > "$RUNNER_TEMP/rb.log" 2>&1 \
+            && echo 'automatic_rollback=ok' | tee -a "$GITHUB_STEP_SUMMARY" \
+            || echo 'automatic_rollback=not possible (first deploy, or no previous version)' | tee -a "$GITHUB_STEP_SUMMARY"
+
+  deploy-preview:
+    permissions: { contents: read }
+    name: Preview (${{ needs.deploy-request.outputs.mode }})
+    needs: deploy-request
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'preview')) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      MODE: ${{ needs.deploy-request.outputs.mode }}
+    steps:
+      - name: Checkout private source
+        if: env.MODE == 'preview'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.deploy-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Set up Node.js 22
+        if: env.MODE == 'preview' || env.MODE == 'preview-shots'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Install, build and dry-run (no credentials in this step)
+        if: env.MODE == 'preview'
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse --short=12 HEAD)"
+          echo "SOURCE_SHA=$sha" >> "$GITHUB_ENV"
+          echo "source=$sha" | tee -a "$GITHUB_STEP_SUMMARY"
+          corepack enable
+          pnpm install --frozen-lockfile --reporter=silent
+          pnpm --filter @airtrack/web build > "$RUNNER_TEMP/web.log" 2>&1 || { echo '::error::web build failed'; exit 1; }
+          cd apps/worker
+          pnpm exec wrangler deploy --env preview --dry-run --outdir "$RUNNER_TEMP/dry" > "$RUNNER_TEMP/dry.log" 2>&1 || {
+            echo '::error::wrangler dry-run failed'; { grep -oE 'ERR_[A-Z_]+|code: [0-9]+' "$RUNNER_TEMP/dry.log" || true; } | sort -u | head; exit 1; }
+          echo 'build=ok dry_run=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check that the preview address is free or already ours
+        if: env.MODE == 'preview'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials.'; exit 78; }
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN"); cf=https://api.cloudflare.com/client/v4
+          curl -sS --max-time 30 "${auth[@]}" "$cf/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/domains?hostname=$PREVIEW_DOMAIN" > "$RUNNER_TEMP/dom.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/dom.json")" == true ]] || { echo '::error::Could not read Worker domains.'; exit 1; }
+          owner="$(jq -r --arg h "$PREVIEW_DOMAIN" '[.result[] | select(.hostname == $h)][0].service // empty' "$RUNNER_TEMP/dom.json")"
+          if [[ "$owner" == "$PREVIEW_WORKER" ]]; then echo 'domain=ours' | tee -a "$GITHUB_STEP_SUMMARY"; exit 0; fi
+          [[ -z "$owner" ]] || { echo '::error::The preview address is attached to another Worker.'; exit 1; }
+          zone="$(curl -sS --max-time 30 "${auth[@]}" "$cf/zones?name=$ZONE_NAME" | jq -r '.result[0].id // empty')"
+          [[ -n "$zone" ]] || { echo '::error::Zone not found.'; exit 1; }
+          echo "::add-mask::$zone"
+          curl -sS --max-time 30 "${auth[@]}" "$cf/zones/$zone/dns_records?name=$PREVIEW_DOMAIN" > "$RUNNER_TEMP/dns.json"
+          if [[ "$(jq -r '.success' "$RUNNER_TEMP/dns.json")" == true ]]; then
+            n="$(jq -r '.result | length' "$RUNNER_TEMP/dns.json")"
+          else
+            [[ "$(curl -sS -H 'accept: application/dns-json' "https://cloudflare-dns.com/dns-query?name=$PREVIEW_DOMAIN&type=A" | jq -r .Status)" == 3 ]] && n=0 || n=1
+          fi
+          [[ "$n" == 0 ]] || { echo '::error::The preview address already has a DNS record that is not ours.'; exit 1; }
+          echo 'domain=free' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: D1 (find or create, migrate) and deploy
+        if: env.MODE == 'preview'
+        shell: bash
+        working-directory: source/apps/worker
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          redact() { sed -E 's/\x1b\[[0-9;]*m//g; s/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32}/<id>/g; s#https://[^ ]+#<url>#g; s/[^ @]+@[^ ]+/<email>/g'; }
+          errors() { { grep -E '\[ERROR\]|\[code: [0-9]+\]|code: [0-9]+|SQLITE_[A-Z_]+' "$1" || echo 'no error line found'; } | redact | cut -c1-220 | head -20; }
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          find_db() {
+            curl -sS --max-time 30 "${auth[@]}" "$api/d1/database?name=$PREVIEW_D1&per_page=50" > "$RUNNER_TEMP/d1.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1.json")" == true ]] || { echo '::error::Could not list D1 databases.' >&2; return 1; }
+            jq -r --arg n "$PREVIEW_D1" '[.result[] | select(.name == $n)][0].uuid // empty' "$RUNNER_TEMP/d1.json"
+          }
+          id="$(find_db)"; how=exists
+          if [[ -z "$id" ]]; then
+            curl -sS --max-time 30 -X POST "${auth[@]}" -H 'Content-Type: application/json' --data "{\"name\":\"$PREVIEW_D1\"}" \
+              "$api/d1/database" > "$RUNNER_TEMP/d1c.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/d1c.json")" == true ]] || { echo '::error::Could not create the D1 database.'; jq -r '.errors[]?.code' "$RUNNER_TEMP/d1c.json" | head -3; exit 1; }
+            id="$(find_db)"; how=created
+          fi
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::Unexpected D1 database id.'; exit 1; }
+          echo "::add-mask::$id"
+          echo "d1=$how" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -q "$PREVIEW_D1_PLACEHOLDER" wrangler.jsonc || { echo '::error::wrangler.jsonc has no placeholder id for the preview database'; exit 1; }
+          sed -i "s/$PREVIEW_D1_PLACEHOLDER/$id/g" wrangler.jsonc
+
+          log="$RUNNER_TEMP/migrate.log"
+          pnpm exec wrangler d1 migrations apply DB --env preview --remote > "$log" 2>&1 || { echo '::error::D1 migrations failed'; errors "$log"; exit 1; }
+          echo 'migrations=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+
+          log="$RUNNER_TEMP/deploy.log"
+          pnpm exec wrangler deploy --env preview --var "APP_VERSION:$SOURCE_SHA" > "$log" 2>&1 || { echo '::error::deploy failed'; errors "$log"; exit 1; }
+          { grep -E 'Total Upload|Uploaded|Deployed' "$log" || true; } | redact | cut -c1-160
+          echo 'deploy=ok' | tee -a "$GITHUB_STEP_SUMMARY"
+          echo 'DEPLOYED=yes' >> "$GITHUB_ENV"
+
+      # After the deploy: a secret needs the Worker to exist, and until its key is set the preview answers nobody.
+      # All derived from one seed, so that the jobs that send to the preview need nothing passed on.
+      - name: Set the preview's secrets
+        if: env.MODE == 'preview'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          APNS_KEY: ${{ secrets.APNS_PRIVATE_KEY }}
+          APNS_KEY_ID: ${{ secrets.APNS_KEY_ID }}
+          APNS_TEAM_ID: ${{ secrets.APNS_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview secrets'; exit 78; }
+          derive() { LABEL="$1" python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),os.environ["LABEL"].encode(),hashlib.sha256).hexdigest())'; }
+          PREVIEW_KEY="$(derive 'airtrack preview key v1')"; INGEST_TOKEN="$(derive 'airtrack preview ingest v1')"; ADMIN_TOKEN="$(derive 'airtrack preview operator v1')"
+          for v in "$PREVIEW_KEY" "$INGEST_TOKEN" "$ADMIN_TOKEN"; do echo "::add-mask::$v"; done
+          umask 077
+          names=(PREVIEW_KEY INGEST_TOKEN ADMIN_TOKEN)
+          [[ -z "$APNS_KEY" || -z "$APNS_KEY_ID" || -z "$APNS_TEAM_ID" ]] || names+=(APNS_KEY APNS_KEY_ID APNS_TEAM_ID)
+          for name in "${names[@]}"; do
+            name="$name" text="${!name}" jq -n '{name:env.name, text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+            curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+              --data @"$RUNNER_TEMP/secret.json" \
+              "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$PREVIEW_WORKER/secrets" > "$RUNNER_TEMP/put.json"
+            rm -f "$RUNNER_TEMP/secret.json"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set a secret of the preview'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+            rm -f "$RUNNER_TEMP/put.json"
+          done
+          echo "secrets_set=${#names[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Live checks
+        shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -uo pipefail
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview key'; exit 78; }
+          key="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$key"
+          SITE_URL="https://$PREVIEW_DOMAIN"
+          fail=0
+          say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          anon() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$SITE_URL$1" || echo 000; }
+          code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 -H "X-AirTrack-Preview: $key" "$SITE_URL$1" || echo 000; }
+          # A brand-new address needs a few minutes for DNS and its certificate.
+          for i in $(seq 1 36); do c="$(anon /)"; [[ "$c" == 401 || "$c" == 200 ]] && break; sleep 10; done
+          for p in / /about/data /api/v1/status /api/v1/airports/LAX/summary; do
+            c="$(anon "$p")"; say "without key $p -> $c"; [[ "$c" == 401 ]] || fail=1
+          done
+          c="$(anon '/unlock?key=wrong')"; say "wrong key link -> $c"; [[ "$c" == 401 ]] || fail=1
+          c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H 'Content-Type: application/json' --data '{}' "$SITE_URL/api/v1/ingest/board/LAX" || echo 000)"
+          say "anonymous timetable -> $c"; [[ "$c" == 401 ]] || fail=1
+          for p in / /about/data /api/v1/status /api/v1/airports/LAX/aircraft /api/v1/airports/BUR/summary; do
+            c=000
+            for i in 1 2 3 4 5 6; do c="$(code "$p")"; [[ "$c" == 200 ]] && break; sleep 8; done
+            say "with key $p -> $c"; [[ "$c" == 200 ]] || fail=1
+          done
+          code / > /dev/null
+          grep -qi '^x-robots-tag:.*noindex' "$RUNNER_TEMP/head" && say 'noindex=yes' || { say 'noindex=no'; fail=1; }
+          grep -qi '^content-security-policy:' "$RUNNER_TEMP/head" && say 'csp=yes' || { say 'csp=no'; fail=1; }
+          code /api/v1/airports/LAX/health > /dev/null
+          say "$(jq -r '"version=\(.data.version) source=\(.data.sourceStatus) via=\(.data.lastIngestVia) last_success=\(.data.lastSuccessAt)"' "$RUNNER_TEMP/body" 2>/dev/null || echo 'health=unreadable')"
+          # Whether aircraft positions and timetables arrive is told, not required: they come from other jobs.
+          for a in LAX BUR LGB SNA ONT; do
+            code "/api/v1/airports/$a/health" > /dev/null
+            say "$(A="$a" jq -r '"timetable_\(env.A | ascii_downcase)=flights \(.data.feed.count // 0), made \(.data.feed.at // "never"), feed heard \(.data.feed.heardAt // "never")"' "$RUNNER_TEMP/body" 2>/dev/null || echo "timetable_${a,,}=unreadable")"
+          done
+          if [[ "${DEPLOYED:-no}" == yes ]]; then
+            v=''
+            for i in 1 2 3 4 5 6; do code /api/v1/airports/LAX/health > /dev/null; v="$(jq -r '.data.version // empty' "$RUNNER_TEMP/body" 2>/dev/null)"; [[ "$v" == "$SOURCE_SHA" ]] && break; sleep 10; done
+            [[ "$v" == "$SOURCE_SHA" ]] && say 'serves_this_build=yes' || { say 'serves_this_build=no'; fail=1; }
+          fi
+          rm -f "$RUNNER_TEMP/body" "$RUNNER_TEMP/head"
+          [[ $fail == 0 ]] || { echo '::error::preview checks failed'; exit 1; }
+
+      # The browser is let in the way a tester is, by the link, so the key goes to this site and to no other.
+      - name: Pictures of the pages (encrypted)
+        if: env.MODE == 'preview-shots'
+        shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          ARTIFACT_KEY: ${{ inputs.artifact_key }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ARTIFACT_KEY" ]] || { echo '::error::artifact_key is required'; exit 64; }
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview key'; exit 78; }
+          work="$RUNNER_TEMP/pictures"; mkdir -p "$work/enc" "$work/shots"; cd "$work"
+          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
+          openssl pkey -pubin -in key.pem -noout || { echo '::error::artifact_key is not a public key'; exit 64; }
+          PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$PREVIEW_KEY"
+          npm init -y > /dev/null
+          npm install --silent --no-audit --no-fund playwright@1.63.0 > install.log 2>&1 || { echo '::error::could not install the browser driver'; exit 1; }
+          npx playwright install --with-deps chromium > browser.log 2>&1 || { echo '::error::could not install the browser'; exit 1; }
+          cat > tour.mjs <<'TOUR'
+          import { chromium } from 'playwright';
+          import { writeFileSync } from 'node:fs';
+
+          const site = process.env.SITE_URL;
+          const key = process.env.PREVIEW_KEY;
+          const out = process.env.OUT;
+          const notes = [];
+          let shots = 0, failed = 0, errors = 0, bad = 0;
+          const phone = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
+          const desk = { viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 };
+          const browser = await chromium.launch();
+
+          async function visit(name, size, locale, pages, scheme = 'light') {
+            const context = await browser.newContext({ ...size, locale, timezoneId: 'America/Los_Angeles', colorScheme: scheme });
+            const page = await context.newPage();
+            page.on('console', (m) => { if (m.type() === 'error') { errors++; notes.push(`${name} console: ${m.text().slice(0, 300)}`); } });
+            page.on('pageerror', (e) => { errors++; notes.push(`${name} error: ${String(e).slice(0, 300)}`); });
+            page.on('response', (r) => {
+              const u = new URL(r.url());
+              if (r.status() >= 400 && u.pathname !== '/unlock') { bad++; notes.push(`${name} ${r.status()} ${u.host}${u.pathname}`); }
+            });
+            let flight = null;
+            try {
+              const first = await page.goto(`${site}/unlock?key=${key}`, { waitUntil: 'load' });
+              if (!first || first.status() !== 200) throw new Error(`the link answered ${first?.status()}`);
+            } catch (e) {
+              failed++; notes.push(`${name} link: ${String(e).replaceAll(key, '<key>').slice(0, 200)}`);
+              await context.close();
+              return;
+            }
+            for (const [label, path, steps = 1] of pages) {
+              try {
+                if (path === '@flight' && !flight) { notes.push(`${name} ${label}: no flight was linked`); continue; }
+                const started = Date.now();
+                await page.goto(site + (path === '@flight' ? flight : path), { waitUntil: 'load' });
+                await page.waitForTimeout(4500);
+                const facts = await page.evaluate(() => ({
+                  height: document.documentElement.scrollHeight,
+                  wide: document.documentElement.scrollWidth - window.innerWidth,
+                  rows: document.querySelectorAll('tbody tr').length,
+                  title: document.title,
+                  flight: document.querySelector('a[href^="/flight/"]')?.getAttribute('href') ?? null,
+                }));
+                flight ??= facts.flight;
+                notes.push(`${name} ${label}: "${facts.title}" height ${facts.height}, sideways ${facts.wide}, table rows ${facts.rows}, ${Date.now() - started - 4500} ms`);
+                for (let i = 0; i < steps; i++) {
+                  const y = i * (size.viewport.height - 140);
+                  if (i > 0 && y >= facts.height - 300) break;
+                  await page.evaluate((top) => window.scrollTo(0, top), y);
+                  await page.waitForTimeout(500);
+                  await page.screenshot({ path: `${out}/${name}-${label}${i ? `-${i}` : ''}.jpg`, type: 'jpeg', quality: 80 });
+                  shots++;
+                }
+              } catch (e) {
+                failed++; notes.push(`${name} ${label}: ${String(e).replaceAll(key, '<key>').slice(0, 200)}`);
+              }
+            }
+            await context.close();
+          }
+
+          const whole = (a) => [
+            [`${a}`, `/airport/${a}`, 5], [`${a}-arrivals`, `/airport/${a}/arrivals`, 3], [`${a}-departures`, `/airport/${a}/departures`, 3],
+            [`${a}-pickup`, `/airport/${a}/pickup`, 2], [`${a}-status`, `/airport/${a}/status`, 3],
+          ];
+          const short = (a) => [[`${a}`, `/airport/${a}`, 3], [`${a}-arrivals`, `/airport/${a}/arrivals`, 2], [`${a}-departures`, `/airport/${a}/departures`, 2]];
+          await visit('phone-zh', phone, 'zh-CN', [
+            ...whole('LAX'), ['flight', '@flight', 2], ...whole('BUR'), ...short('LGB'), ...short('SNA'), ...short('ONT'),
+            ['about', '/about/data', 6], ['privacy', '/privacy', 3], ['more', '/more', 2],
+          ]);
+          await visit('phone-en', phone, 'en-US', [...short('BUR'), ['about', '/about/data', 6], ['LAX', '/airport/LAX', 3]]);
+          await visit('phone-es', phone, 'es-US', [...short('ONT'), ['about', '/about/data', 6]]);
+          await visit('phone-dark', phone, 'zh-CN', [...short('SNA'), ['LAX-arrivals', '/airport/LAX/arrivals', 2]], 'dark');
+          await visit('desk-zh', desk, 'zh-CN', [
+            ...whole('LAX').map(([l, p]) => [l, p, 2]), ['flight', '@flight', 1], ...short('BUR'), ['BUR-status', '/airport/BUR/status', 2], ['about', '/about/data', 3],
+          ]);
+          await visit('desk-en', desk, 'en-US', [...short('SNA'), ['LAX', '/airport/LAX', 2]]);
+          await browser.close();
+          writeFileSync(`${out}/notes.txt`, notes.join('\n') + '\n');
+          console.log(`web_shots=${shots} web_pages_failed=${failed} web_console_errors=${errors} web_bad_responses=${bad}`);
+          TOUR
+          SITE_URL="https://$PREVIEW_DOMAIN" PREVIEW_KEY="$PREVIEW_KEY" OUT="$work/shots" node tour.mjs > tour.log 2>&1 || echo 'web_tour=failed' | tee -a "$GITHUB_STEP_SUMMARY"
+          { grep -E '^web_[a-z_]+=[0-9]+( web_[a-z_]+=[0-9]+)*$' tour.log || echo 'web_shots=unreadable'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -rqF "$PREVIEW_KEY" shots/notes.txt 2>/dev/null; then echo '::error::the key is in the notes'; rm -rf shots; exit 1; fi
+          openssl rand -hex 32 > pass
+          tar czf - shots | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -out enc/data.bin
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
+          rm -rf pass key.pem shots tour.log
+          echo "artifact_kb=$(( $(stat -c %s enc/data.bin) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the encrypted pictures
+        if: env.MODE == 'preview-shots'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airtrack-preview-pictures
+          path: ${{ runner.temp }}/pictures/enc
+          retention-days: 1
+          if-no-files-found: error
+
+  deploy-vm:
+    permissions: { contents: read }
+    name: VM facts
+    needs: deploy-request
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), needs.deploy-request.outputs.mode)) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      MODE: ${{ needs.deploy-request.outputs.mode }}
+    outputs:
+      arch: ${{ steps.vm.outputs.arch }}
+    steps:
+      - &cloudflared
+        name: Install cloudflared (official release, pinned, checksum)
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$RUNNER_ARCH" in
+            X64) arch=amd64; sum=053b80b0a23031a038fdbf3c073f59f82b8f1f152aa67971d7383ffafc0dbab0 ;;
+            ARM64) arch=arm64; sum=89297ebfb9e8c99c0dc013a1140601453cf3798d8306c5591651f4a3f5210be8 ;;
+            *) echo '::error::unsupported runner architecture'; exit 1 ;;
+          esac
+          curl -fsSL -o "$RUNNER_TEMP/cloudflared" "https://github.com/cloudflare/cloudflared/releases/download/$CLOUDFLARED_VERSION/cloudflared-linux-$arch"
+          echo "$sum  $RUNNER_TEMP/cloudflared" | sha256sum --check --quiet -
+          chmod +x "$RUNNER_TEMP/cloudflared"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      - &ssh
+        name: SSH helper
+        shell: bash
+        env:
+          KEY: ${{ secrets.ORACLE_SSH_KEY || secrets.ORACLE_API_TOKEN }}
+          HOST: ${{ secrets.ORACLE_SSH_HOST }}
+          SSH_USER: ${{ secrets.ORACLE_SSH_USER }}
+          HOST_KEY: ${{ secrets.ORACLE_SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ -n "$KEY" && -n "$HOST" && -n "$SSH_USER" ]] || { echo '::error::ORACLE_SSH_* secrets are not set'; exit 78; }
+          echo "::add-mask::$HOST"
+          d="$RUNNER_TEMP/ssh"; mkdir -p "$d"
+          printf '%s\n' "$KEY" > "$d/key"
+          shk=accept-new
+          if [[ -n "${HOST_KEY:-}" ]]; then
+            printf '%s %s\n' "$HOST" "$(printf '%s\n' "$HOST_KEY" | tr -d '\r' | awk 'NF { print $1, $2; exit }')" > "$d/known"; shk=yes
+          else
+            echo '::warning::ORACLE_SSH_HOST_KEY is not set: the VM host key is trusted on first use'
+          fi
+          cat > "$d/config" <<EOF
+          Host vm
+            HostName $HOST
+            User $SSH_USER
+            IdentityFile $d/key
+            IdentitiesOnly yes
+            BatchMode yes
+            StrictHostKeyChecking $shk
+            UserKnownHostsFile $d/known
+            ConnectTimeout 20
+            ServerAliveInterval 15
+            LogLevel ERROR
+            ProxyCommand cloudflared access ssh --hostname %h
+          EOF
+          # vm.sh '<script>': $D is a working docker command on the VM. Only key=value lines are shown.
+          cat > "$d/vm.sh" <<'SH'
+          #!/usr/bin/env bash
+          set -uo pipefail
+          d="$(cd "$(dirname "$0")" && pwd)"
+          pre='set -uo pipefail; D=docker; docker info >/dev/null 2>&1 || D="sudo -n docker"; $D info >/dev/null 2>&1 || { echo docker=unavailable; exit 3; }; '
+          rc=0
+          timeout "${T:-120}" ssh -F "$d/config" vm "$pre$1" > "$d/out" 2> "$d/err" || rc=$?
+          grep -E '^[a-z_]+=[A-Za-z0-9 ._:,()%/-]{0,80}$' "$d/out" || true
+          if [[ $rc -ne 0 ]]; then
+            if grep -q 'Permission denied' "$d/err"; then why=permission-denied
+            elif grep -qiE 'Host key verification failed|IDENTIFICATION HAS CHANGED' "$d/err"; then why=host-key-mismatch
+            elif grep -qiE '530|502|websocket|bad handshake' "$d/err"; then why=tunnel-not-connected
+            elif [[ $rc -eq 124 ]]; then why=timeout; else why="remote-exit-$rc"; fi
+            echo "vm_result=failed ($why)"
+          fi
+          exit "$rc"
+          SH
+
+      - name: Facts, status or stop
+        id: vm
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -uo pipefail
+          facts='echo "arch=$(uname -m)"; echo "mem_available_mb=$(awk "/MemAvailable/ {print int(\$2/1024)}" /proc/meminfo)"; echo "disk_free_gb=$(df -BG --output=avail / | tail -1 | tr -cd 0-9)"; echo "containers_running=$($D ps -q | wc -l)"; x=$($D inspect -f "{{.State.Status}}" airtrack-collector 2>/dev/null); echo "collector=${x:-absent}"; '
+          status='if [ -n "$x" ]; then echo "collector_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"; echo "collector_image=$($D inspect -f "{{.Config.Image}}" airtrack-collector)"; echo "collector_mirror=$($D inspect -f "{{range .Config.Env}}{{println .}}{{end}}" airtrack-collector | grep -c "^MIRROR_API_URL=")"; fi; '
+          stop='$D rm -f airtrack-collector >/dev/null 2>&1; echo stopped=airtrack-collector; '
+          s="$facts"
+          [[ "$MODE" == status ]] && s="$s$status"
+          [[ "$MODE" == stop ]] && s="$stop$facts"
+          rc=0; bash "$RUNNER_TEMP/ssh/vm.sh" "$s" > "$RUNNER_TEMP/facts" || rc=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/facts"
+          case "$(sed -n 's/^arch=//p' "$RUNNER_TEMP/facts")" in
+            aarch64|arm64) echo arch=arm64 >> "$GITHUB_OUTPUT" ;;
+            x86_64|amd64) echo arch=amd64 >> "$GITHUB_OUTPUT" ;;
+          esac
+          exit $rc
+
+      - &cleanup
+        name: Remove the SSH material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/collector.env" "$RUNNER_TEMP/feed.env"
+
+  deploy-collector:
+    permissions: { contents: read }
+    name: Collector (${{ needs.deploy-vm.outputs.arch }})
+    needs: [deploy-request, deploy-cloudflare, deploy-vm]
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (!cancelled() && needs.deploy-vm.result == 'success' && ((needs.deploy-request.outputs.mode == 'all' && needs.deploy-cloudflare.result == 'success') || needs.deploy-request.outputs.mode == 'collector')) }}"
+    runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      ARCH: ${{ needs.deploy-vm.outputs.arch }}
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.deploy-cloudflare.outputs.sha || needs.deploy-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Build the image and run its offline selftest
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -t "airtrack-collector:$sha" source/apps/collector > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; exit 1; }
+          docker run --rm --network none --read-only --tmpfs /tmp:size=8m --cap-drop ALL --security-opt no-new-privileges \
+            "airtrack-collector:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-collector:$sha") / 1048576 )) selftest=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      # Before the token changes: when this fails, the running collector goes on as it is.
+      - name: Ship the image
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-collector:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-collector:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+          # Whether the running collector sends to the preview too: `keep` goes by this.
+          vm '$D inspect -f "{{range .Config.Env}}{{println .}}{{end}}" airtrack-collector 2>/dev/null | grep -q "^MIRROR_API_URL=" && echo mirror_now=on || echo mirror_now=off' > "$RUNNER_TEMP/mirror"
+          grep -qx 'mirror_now=on' "$RUNNER_TEMP/mirror" && echo 'MIRROR_NOW=on' >> "$GITHUB_ENV" || echo 'MIRROR_NOW=off' >> "$GITHUB_ENV"
+
+      - name: Rotate INGEST_TOKEN on the Worker
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          MIRROR: ${{ inputs.mirror || 'keep' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          acct="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          auth=(-H "Authorization: Bearer $CLOUDFLARE_API_TOKEN")
+          echo "SITE_URL=https://$PUBLIC_DOMAIN" >> "$GITHUB_ENV"
+          token="$(openssl rand -hex 32)"; echo "::add-mask::$token"
+          printf 'API_URL=https://%s\nINGEST_TOKEN=%s\n' "$PUBLIC_DOMAIN" "$token" > "$RUNNER_TEMP/collector.env"
+          # The preview holds this token (job preview): derived, so that neither job has to pass it on.
+          want="$MIRROR"; [[ "$want" == on || "$want" == off ]] || want="${MIRROR_NOW:-off}"
+          if [[ "$want" == on && -n "$SEED" ]]; then
+            other="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
+            echo "::add-mask::$other"
+            printf 'MIRROR_API_URL=https://%s\nMIRROR_INGEST_TOKEN=%s\n' "$PREVIEW_DOMAIN" "$other" >> "$RUNNER_TEMP/collector.env"
+            echo 'mirror=on' | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'mirror=off' | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          jq -n --arg v "$token" '{name:"INGEST_TOKEN", text:$v, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT "${auth[@]}" -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/secret.json" \
+            "$acct/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the Worker secret'; jq -r '.errors[]?.code' "$RUNNER_TEMP/put.json" | head -3; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'ingest_token=rotated' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: (Re)start the container
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/collector.env; echo env=staged' < "$RUNNER_TEMP/collector.env"
+          rm -f "$RUNNER_TEMP/collector.env"
+          vm "S=$SHA"'
+            $D volume inspect airtrack-collector-data >/dev/null 2>&1 || $D volume create airtrack-collector-data >/dev/null
+            P=$($D inspect -f "{{.Config.Image}}" airtrack-collector 2>/dev/null || true)
+            start() {
+              $D rm -f airtrack-collector >/dev/null 2>&1
+              $D run -d --name airtrack-collector --restart unless-stopped --read-only --tmpfs /tmp:size=8m \
+                --cpus 0.2 --memory 128m --pids-limit 64 --cap-drop ALL --security-opt no-new-privileges \
+                --log-opt max-size=2m --log-opt max-file=2 -v airtrack-collector-data:/data \
+                --env-file ~/airtrack/collector.env "$1" >/dev/null
+            }
+            rc=0; start "airtrack-collector:$S" || rc=$?
+            # The token is the new one by now, so the previous image goes on with it.
+            if [ $rc -ne 0 ] && [ -n "$P" ] && [ "$P" != "airtrack-collector:$S" ]; then
+              start "$P" && echo collector_previous=restarted || echo collector_previous=failed
+            fi
+            rm -f ~/airtrack/collector.env
+            [ $rc -eq 0 ] && echo collector=started || { echo collector=failed; exit 7; }
+            # keep this image and the previous one, remove older airtrack-collector images only
+            $D image ls airtrack-collector --format "airtrack-collector:{{.Tag}}" | grep -vxF -e "airtrack-collector:$S" -e "${P:-none}" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      - name: Wait for data pushed by the collector
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -uo pipefail
+          since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"; ok=no; line=''
+          for i in $(seq 1 36); do
+            sleep 15
+            line="$(curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/health" | jq -r '"via=\(.data.lastIngestVia) source=\(.data.sourceStatus) last_success=\(.data.lastSuccessAt) http=\(.data.lastHttpStatus) error=\(.data.lastErrorCode) quota_remaining=\(.data.quota.remaining) interval=\(.data.intervalSeconds)"' 2>/dev/null || true)"
+            t="$(sed -nE 's/.*last_success=([^ ]+).*/\1/p' <<< "$line")"
+            [[ "$line" == via=collector* && "$t" > "$since" ]] && { ok=yes; break; }
+          done
+          echo "$line" | tee -a "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/ssh/vm.sh" 'echo "collector=$($D inspect -f "{{.State.Status}}" airtrack-collector)"; echo "collector_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-collector)"; echo "collector_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-collector | tr -d " ")"' | tee -a "$GITHUB_STEP_SUMMARY"
+          curl -s --max-time 20 "$SITE_URL/api/v1/airports/LAX/aircraft" | jq -r '"aircraft=\(.data.counts.observedAircraft) arrivals=\(.data.counts.inferredArrivals) departures=\(.data.counts.inferredDepartures) stale=\(.meta.stale) demo=\(.meta.isDemo)"' | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $ok == yes ]] || { echo '::error::no successful push from the collector within 9 minutes'; exit 1; }
+
+      - *cleanup
+
+  # A private test of the FAA traffic flow feed: it records and shows nothing. Counts only in this log.
+  deploy-swimtest:
+    permissions: { contents: read }
+    name: Feed test (${{ needs.deploy-request.outputs.mode }})
+    needs: [deploy-request, deploy-vm]
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'swimtest') && needs.deploy-vm.result == 'success') }}"
+    runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 25
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      ARCH: ${{ needs.deploy-vm.outputs.arch }}
+      MODE: ${{ needs.deploy-request.outputs.mode }}
+      # Only key=value lines pass vm.sh, so the counts are reshaped on the VM.
+      REPORT: >-
+        x=$($D inspect -f "{{.State.Status}}" airtrack-swimtest 2>/dev/null || true);
+        echo "swimtest_state=${x:-absent}";
+        if [ -n "$x" ]; then
+        echo "swimtest_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-swimtest)";
+        echo "swimtest_started=$($D inspect -f "{{.State.StartedAt}}" airtrack-swimtest | cut -c1-19)";
+        echo "swimtest_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-swimtest | tr -d " ")";
+        $D logs --tail 400 airtrack-swimtest 2>&1 | grep -E "^connection=" | tail -2 | tr "=" ":" | sed "s/^/swim_log=/";
+        $D logs --tail 400 airtrack-swimtest 2>&1 | grep -E "^documents=" | tail -3 | while read -r l; do
+        echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
+        echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
+        echo "swim_disk_mb=$($D exec airtrack-swimtest du -sm /data/swim 2>/dev/null | cut -f1)";
+        echo "swim_files=$($D exec airtrack-swimtest sh -c "ls /data/swim | wc -l" 2>/dev/null)";
+        fi
+    steps:
+      - name: Checkout private source
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.deploy-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Build the image and run its offline selftest
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -t "airtrack-swimtest:$sha" source/apps/swimtest > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; exit 1; }
+          docker run --rm --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges \
+            "airtrack-swimtest:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          grep -qx 'selftest=ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-swimtest:$sha") / 1048576 )) selftest=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # After the build, so that a run without the settings still proves the image.
+      - name: Read the connection settings
+        if: env.MODE == 'swimtest'
+        shell: bash
+        env:
+          SWIM_URL: ${{ secrets.AIRTRACK_SWIM_URL }}
+          SWIM_VPN: ${{ secrets.AIRTRACK_SWIM_VPN }}
+          SWIM_QUEUE: ${{ secrets.AIRTRACK_SWIM_QUEUE }}
+          SWIM_USER: ${{ secrets.AIRTRACK_SWIM_USER }}
+          SWIM_PASSWORD: ${{ secrets.AIRTRACK_SWIM_PASSWORD }}
+        run: |
+          set -euo pipefail
+          missing=''
+          for n in SWIM_URL SWIM_VPN SWIM_QUEUE SWIM_USER SWIM_PASSWORD; do
+            v="${!n}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+            [[ -n "$v" ]] || missing="$missing AIRTRACK_$n"
+            [[ "$v" != *$'\n'* ]] || { echo "::error::AIRTRACK_$n has more than one line"; exit 78; }
+            printf -v "$n" '%s' "$v"
+          done
+          [[ -z "$missing" ]] || { echo "::error::repository secrets not set:$missing"; exit 78; }
+          # Encrypted transport only.
+          [[ "$SWIM_URL" =~ ^tcps://[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] || { echo '::error::AIRTRACK_SWIM_URL must look like tcps://host:port'; exit 78; }
+          umask 077
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\n' \
+            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" > "$RUNNER_TEMP/swimtest.env"
+          echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      - name: Ship the image
+        if: env.MODE == 'swimtest' || env.MODE == 'swimtest-compare'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-swimtest:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-swimtest:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+
+      # Started without a restart policy: a refused login must not be repeated against the account.
+      - name: Start the container
+        if: env.MODE == 'swimtest'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/swimtest.env; echo env=staged' < "$RUNNER_TEMP/swimtest.env"
+          rm -f "$RUNNER_TEMP/swimtest.env"
+          T=240 vm "S=$SHA"'
+            $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
+            $D rm -f airtrack-swimtest >/dev/null 2>&1
+            rc=0
+            $D run -d --name airtrack-swimtest --restart no --read-only --tmpfs /tmp:size=16m \
+              --cpus 0.5 --memory 256m --pids-limit 128 --cap-drop ALL --security-opt no-new-privileges \
+              --log-opt max-size=1m --log-opt max-file=2 -v airtrack-swimtest-data:/data \
+              --env-file ~/airtrack/swimtest.env "airtrack-swimtest:$S" >/dev/null || rc=$?
+            rm -f ~/airtrack/swimtest.env
+            [ $rc -eq 0 ] || { echo swimtest=not_started; exit 7; }
+            l=""
+            for i in $(seq 1 24); do
+              sleep 5
+              l=$($D logs airtrack-swimtest 2>&1 | grep -E "^connection=" | tail -1)
+              [ -n "$l" ] && break
+            done
+            echo "swim_log=$(echo "${l:-connection=silent}" | tr "=" ":")"
+            if [ "$l" = "connection=open" ]; then
+              $D update --restart on-failure:5 airtrack-swimtest >/dev/null; echo swimtest=started
+            else
+              $D rm -f airtrack-swimtest >/dev/null 2>&1; echo swimtest=removed; exit 7
+            fi
+            $D image ls airtrack-swimtest --format "airtrack-swimtest:{{.Tag}}" | grep -vxF "airtrack-swimtest:$S" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      # A container of its own: the recorder and its connection are left alone. The volume is read-only here.
+      - name: Compare (numbers only)
+        if: env.MODE == 'swimtest-compare'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          # The operator token (derived as in the cloudflare job) opens the site's own comparison with its timetable.
+          token="$(python3 -c 'import hashlib,hmac,os;s=os.environ["SEED"].strip().encode();print(hmac.new(s,b"airtrack operator token v1",hashlib.sha256).hexdigest() if s else "")')"
+          [[ -z "$token" ]] || echo "::add-mask::$token"
+          printf 'COMPARE_TOKEN=%s\n' "$token" | bash "$RUNNER_TEMP/ssh/vm.sh" 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/swimcompare.env; echo env=staged'
+          T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "S=$SHA"'
+            $D rm -f airtrack-swimcompare >/dev/null 2>&1
+            rc=0
+            $D run --rm --name airtrack-swimcompare --read-only --tmpfs /tmp:size=16m --cpus 0.5 --memory 512m --pids-limit 128 \
+              --cap-drop ALL --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro \
+              --env-file ~/airtrack/swimcompare.env \
+              --entrypoint java "airtrack-swimtest:$S" -Xmx384m -jar /app/swimtest.jar compare 2>/dev/null || rc=$?
+            rm -f ~/airtrack/swimcompare.env
+            echo "compare_exit=$rc"
+            R=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null || true)
+            [ "$R" = "airtrack-swimtest:$S" ] || $D rmi "airtrack-swimtest:$S" >/dev/null 2>&1; echo compare_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The messages pass this runner in a file and leave it encrypted; vm.sh prints none of their lines.
+      - name: Sample (encrypted)
+        if: env.MODE == 'swimtest-sample'
+        shell: bash
+        env:
+          ARTIFACT_KEY: ${{ inputs.artifact_key }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ARTIFACT_KEY" ]] || { echo '::error::artifact_key is required'; exit 64; }
+          work="$RUNNER_TEMP/sample"; mkdir -p "$work/enc"; cd "$work"
+          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
+          openssl pkey -pubin -in key.pem -noout || { echo '::error::artifact_key is not a public key'; exit 64; }
+          remote=$(cat <<'REMOTE'
+          I=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null) || { echo sample=no_recorder; exit 7; }
+          $D run --rm --read-only --network none --cpus 0.5 --memory 256m --pids-limit 64 --cap-drop ALL \
+            --security-opt no-new-privileges --tmpfs /tmp:size=8m -v airtrack-swimtest-data:/data:ro --entrypoint sh "$I" -c \
+            'all() { zcat /data/swim/*.jsonl.gz 2>/dev/null; };
+             all | grep -E "msgType=.{1,2}flightPlanCancellation|iversionCancelData|diversionIndicator>(AIRBORN|GROUND)" | grep -oE "flightRef=.{1,2}[0-9]+" | sort -u | head -400 > /tmp/refs;
+             { all | grep -E "flightRef=.{1,2}[0-9]*7[0-3][^0-9]"; all | grep -v "msgType=.{1,2}FlightSectors" | grep -F -f /tmp/refs; } | gzip -9 | base64' | sed "s/^/B64 /"
+          echo sample=sent
+          REMOTE
+          )
+          T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "$remote" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep '^B64 ' "$RUNNER_TEMP/ssh/out" | cut -c5- | base64 -d > sample.jsonl.gz
+          : > "$RUNNER_TEMP/ssh/out"
+          echo "sample_lines=$(zcat sample.jsonl.gz | wc -l) sample_kb=$(( $(stat -c %s sample.jsonl.gz) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          openssl rand -hex 32 > pass
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -in sample.jsonl.gz -out enc/data.bin
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
+          rm -f sample.jsonl.gz pass key.pem
+
+      - name: Upload the encrypted sample
+        if: env.MODE == 'swimtest-sample'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airtrack-feed-sample
+          path: ${{ runner.temp }}/sample/enc
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Stop
+        if: env.MODE == 'swimtest-stop'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-swimtest >/dev/null 2>&1; echo stopped=airtrack-swimtest' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report (counts only)
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != swimtest ]] || sleep 150
+          T=180 bash "$RUNNER_TEMP/ssh/vm.sh" "$REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the settings file
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/swimtest.env"
+      - *cleanup
+
+  deploy-feed:
+    permissions: { contents: read }
+    name: Feed (${{ needs.deploy-request.outputs.mode }})
+    needs: [deploy-request, deploy-vm]
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'feed') && needs.deploy-vm.result == 'success') }}"
+    runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    env:
+      WORKER_NAME: "airtrack"
+      D1_NAME: "airtrack"
+      PUBLIC_DOMAIN: "air.readori.com"
+      PREVIEW_DOMAIN: "air-preview.readori.com"
+      PREVIEW_WORKER: "airtrack-preview"
+      PREVIEW_D1: "airtrack-preview"
+      PREVIEW_D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000001"
+      ZONE_NAME: "readori.com"
+      D1_PLACEHOLDER: "00000000-0000-0000-0000-000000000000"
+      CLOUDFLARED_VERSION: "2026.10.3"
+      WRANGLER_SEND_METRICS: "false"
+      ARCH: ${{ needs.deploy-vm.outputs.arch }}
+      MODE: ${{ needs.deploy-request.outputs.mode }}
+      # Only key=value lines pass vm.sh. The service writes its totals as such lines; the receiver's are reshaped.
+      REPORT: >-
+        x=$($D inspect -f "{{.State.Status}}" airtrack-feed 2>/dev/null || true);
+        echo "feed_state=${x:-absent}";
+        if [ -n "$x" ]; then
+        echo "feed_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-feed)";
+        echo "feed_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-feed)";
+        echo "feed_started=$($D inspect -f "{{.State.StartedAt}}" airtrack-feed | cut -c1-19)";
+        echo "feed_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-feed | tr -d " ")";
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^connection=" | tail -2 | tr "=" ":" | sed "s/^/swim_log=/";
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^documents=" | tail -2 | while read -r l; do
+        echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
+        echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^replay_[a-z_]+=" | tail -4;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -22;
+        echo "swim_disk_mb=$($D exec airtrack-feed du -sm /data/swim 2>/dev/null | cut -f1)";
+        fi
+    steps:
+      - name: Checkout private source
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.deploy-request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      # The image holds the receiver (Java) and the maker of the timetables (Node); each proves itself offline.
+      - name: Build the image and run its offline selftests
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -f source/apps/feed/Dockerfile -t "airtrack-feed:$sha" source > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; { grep -oE 'ERROR: [a-z ]{0,60}|failed to [a-z ]{0,60}' "$RUNNER_TEMP/build.log" || true; } | sort -u | head -5; exit 1; }
+          offline=(docker run --rm --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges)
+          "${offline[@]}" "airtrack-feed:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          grep -qx 'selftest ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::selftest failed'; exit 1; }
+          "${offline[@]}" --entrypoint java "airtrack-feed:$sha" -jar /app/swimtest.jar selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::receiver selftest failed'; exit 1; }
+          grep -qx 'selftest=ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::receiver selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-feed:$sha") / 1048576 )) selftests=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # After the build, so that a run without the settings still proves the image.
+      - name: Read the settings
+        if: env.MODE == 'feed'
+        shell: bash
+        env:
+          SWIM_URL: ${{ secrets.AIRTRACK_SWIM_URL }}
+          SWIM_VPN: ${{ secrets.AIRTRACK_SWIM_VPN }}
+          SWIM_QUEUE: ${{ secrets.AIRTRACK_SWIM_QUEUE }}
+          SWIM_USER: ${{ secrets.AIRTRACK_SWIM_USER }}
+          SWIM_PASSWORD: ${{ secrets.AIRTRACK_SWIM_PASSWORD }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          missing=''
+          for n in SWIM_URL SWIM_VPN SWIM_QUEUE SWIM_USER SWIM_PASSWORD; do
+            v="${!n}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+            [[ -n "$v" ]] || missing="$missing AIRTRACK_$n"
+            [[ "$v" != *$'\n'* ]] || { echo "::error::AIRTRACK_$n has more than one line"; exit 78; }
+            printf -v "$n" '%s' "$v"
+          done
+          [[ -z "$missing" ]] || { echo "::error::repository secrets not set:$missing"; exit 78; }
+          [[ "$SWIM_URL" =~ ^tcps://[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] || { echo '::error::AIRTRACK_SWIM_URL must look like tcps://host:port'; exit 78; }
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview site token'; exit 78; }
+          # The preview site holds the same token (job preview): derived, so that neither job has to pass it on.
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          umask 077
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=private\n' \
+            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" "$PREVIEW_DOMAIN" "$token" > "$RUNNER_TEMP/feed.env"
+          echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      - name: Ship the image
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-feed:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-feed:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+
+      # One consumer on the queue: the recorder is stopped first, and started again when this does not connect.
+      # Started without a restart policy: a refused login must not be repeated against the account.
+      - name: Start the container
+        if: env.MODE == 'feed'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/feed.env; echo env=staged' < "$RUNNER_TEMP/feed.env"
+          rm -f "$RUNNER_TEMP/feed.env"
+          T=1000 vm "S=$SHA"'
+            $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
+            had=$($D inspect -f "{{.State.Running}}" airtrack-swimtest 2>/dev/null || true)
+            $D stop -t 20 airtrack-swimtest >/dev/null 2>&1
+            $D rm -f airtrack-feed >/dev/null 2>&1
+            back() { if [ "$had" = true ]; then $D start airtrack-swimtest >/dev/null 2>&1 && echo recorder=back; fi; }
+            rc=0
+            $D run -d --name airtrack-feed --restart no --read-only --tmpfs /tmp:size=16m \
+              --cpus 1 --memory 640m --pids-limit 192 --cap-drop ALL --security-opt no-new-privileges \
+              --log-opt max-size=1m --log-opt max-file=3 -v airtrack-swimtest-data:/data \
+              --env-file ~/airtrack/feed.env "airtrack-feed:$S" >/dev/null || rc=$?
+            rm -f ~/airtrack/feed.env
+            [ $rc -eq 0 ] || { echo feed=not_started; back; exit 7; }
+            l=""
+            # It reads the recording before it connects, which takes minutes.
+            for i in $(seq 1 160); do
+              sleep 5
+              l=$($D logs airtrack-feed 2>&1 | grep -E "^connection=" | tail -1)
+              [ -n "$l" ] && break
+              [ "$($D inspect -f "{{.State.Running}}" airtrack-feed 2>/dev/null)" = true ] || break
+            done
+            echo "swim_log=$(echo "${l:-connection=silent}" | tr "=" ":")"
+            if [ "$l" = "connection=open" ]; then
+              $D update --restart on-failure:5 airtrack-feed >/dev/null; echo feed=started
+              $D rm -f airtrack-swimtest >/dev/null 2>&1; echo recorder=removed
+            else
+              $D rm -f airtrack-feed >/dev/null 2>&1; echo feed=removed; back; exit 7
+            fi
+            $D image ls airtrack-feed --format "airtrack-feed:{{.Tag}}" | grep -vxF "airtrack-feed:$S" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      # A container of its own: whoever holds the connection is left alone. The volume is read-only here.
+      - name: Replay (totals only)
+        if: env.MODE == 'feed-replay'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          # The operator token (derived as in the cloudflare job) opens the site's own comparison with its timetable.
+          token="$(python3 -c 'import hashlib,hmac,os;s=os.environ["SEED"].strip().encode();print(hmac.new(s,b"airtrack operator token v1",hashlib.sha256).hexdigest() if s else "")')"
+          [[ -z "$token" ]] || echo "::add-mask::$token"
+          printf 'COMPARE_TOKEN=%s\nCOMPARE_API=https://%s/api/v1\nREPLAY_HOURS=48\n' "$token" "$PUBLIC_DOMAIN" \
+            | bash "$RUNNER_TEMP/ssh/vm.sh" 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/feedreplay.env; echo env=staged'
+          T=1200 bash "$RUNNER_TEMP/ssh/vm.sh" "S=$SHA"'
+            $D rm -f airtrack-feedreplay >/dev/null 2>&1
+            rc=0
+            $D run --rm --name airtrack-feedreplay --read-only --tmpfs /tmp:size=16m --cpus 1 --memory 768m --pids-limit 128 \
+              --cap-drop ALL --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro \
+              --env-file ~/airtrack/feedreplay.env "airtrack-feed:$S" replay 2>/dev/null || rc=$?
+            rm -f ~/airtrack/feedreplay.env
+            echo "replay_exit=$rc"
+            R=$($D inspect -f "{{.Config.Image}}" airtrack-feed 2>/dev/null || true)
+            [ "$R" = "airtrack-feed:$S" ] || $D rmi "airtrack-feed:$S" >/dev/null 2>&1; echo replay_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop
+        if: env.MODE == 'feed-stop'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-feed >/dev/null 2>&1; echo stopped=airtrack-feed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report (counts only)
+        if: env.MODE != 'feed-replay'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != feed ]] || sleep 150
+          T=180 bash "$RUNNER_TEMP/ssh/vm.sh" "$REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the settings file
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/feed.env"
+      - *cleanup
