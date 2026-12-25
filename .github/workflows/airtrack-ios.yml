@@ -10,6 +10,9 @@
 #                the shared Match repo with the EXISTING shared Distribution identity (never creates
 #                certificates, never touches other apps' profiles). Needs confirm=WRITE.
 #   testflight : Match (readonly) -> signed archive -> IPA -> altool validate -> altool upload.
+#                server=preview builds the app for the private preview of the next version instead of the public
+#                service: its address and its key (derived here, never printed) are built in, so such a build is
+#                for the internal testers only.
 #
 # Safety rules (public repo, public logs):
 #   - workflow_dispatch only; never pull_request. Third-party actions pinned to commit SHAs.
@@ -18,7 +21,7 @@
 #   - the signed IPA never leaves the runner.
 name: AirTrack iOS CI
 
-run-name: AirTrack iOS · ${{ inputs.mode }}${{ inputs.build_number && format(' · build {0}', inputs.build_number) || '' }}
+run-name: AirTrack iOS · ${{ inputs.mode }}${{ inputs.build_number && format(' · build {0}', inputs.build_number) || '' }}${{ inputs.server == 'preview' && ' · preview' || '' }}
 
 on:
   workflow_dispatch:
@@ -54,6 +57,12 @@ on:
         required: false
         default: ''
         type: string
+      server:
+        description: 'testflight only: the service the build talks to. preview = the private preview, for internal testers.'
+        required: false
+        default: production
+        type: choice
+        options: [production, preview]
 
 permissions:
   contents: read
@@ -79,6 +88,9 @@ env:
   SOURCE_REF: ${{ inputs.ref }}
   VERSION_INPUT: ${{ inputs.version }}
   BUILD_NUMBER_INPUT: ${{ inputs.build_number }}
+  SERVER: ${{ inputs.server || 'production' }}
+  # As in airtrack-deploy.yml.
+  PREVIEW_DOMAIN: air-preview.readori.com
 
 jobs:
   ios:
@@ -319,8 +331,23 @@ jobs:
           shot es-ships-explain 5 -demo YES -lang es -appearance dark -tab ships -scroll 1 -explain "En la terminal"
           shot zh-settings-ships 3 -demo YES -lang zh -screen settings
           shot en-settings-sources 3 -demo YES -lang en -appearance dark -screen settings-sources -scroll 0.6
+          # AirTrack Pro and the timetables of our own making. An app from before them shows its first page here.
+          for l in zh en es; do shot "$l-paywall" 3 -demo YES -lang "$l" -screen paywall; shot "$l-settings-pro" 4 -demo YES -lang "$l" -screen settings-pro; done
+          shot dark-paywall 3 -demo YES -lang zh -appearance dark -screen paywall
+          shot zh-today-pro 3 -demo YES -lang zh -pro YES
+          shot zh-today-pro-scrolled 3 -demo YES -lang zh -pro YES -scroll 0.2
+          shot zh-out-pro 3 -demo YES -lang zh -pro YES -screen out
+          for l in zh en es; do shot "$l-outlook" 4 -demo YES -lang "$l" -screen outlook; shot "$l-outlook-scrolled" 4 -demo YES -lang "$l" -screen outlook -scroll 0.4; done
+          shot dark-outlook 4 -demo YES -lang zh -appearance dark -screen outlook
+          for l in zh en es; do shot "$l-bur-today" 3 -demo YES -lang "$l" -airport BUR; shot "$l-bur-estimated" 4 -demo YES -lang "$l" -airport BUR -screen estimated; done
+          for s in hour flight pickup search out; do shot "zh-bur-$s" 4 -demo YES -lang zh -airport BUR -screen "$s"; done
+          shot zh-bur-settings-sources 4 -demo YES -lang zh -airport BUR -screen settings-sources
+          shot dark-bur-today 3 -demo YES -lang zh -appearance dark -airport BUR
           # The largest text the app follows, in the language with the longest words.
           xcrun simctl ui "$UDID" content_size accessibility-large || echo '::warning::Could not set the text size.'
+          shot es-large-paywall 3 -demo YES -lang es -screen paywall
+          shot es-large-outlook 4 -demo YES -lang es -screen outlook
+          shot es-large-bur-today 3 -demo YES -lang es -airport BUR
           for s in today airport out pickup flight search settings; do shot "es-large-$s" 3 -demo YES -lang es -screen "$s"; done
           shot es-large-pickup-denied 3 -demo YES -lang es -screen pickup -remind YES -notifications denied
           shot zh-large-today 3 -demo YES -lang zh -appearance dark -screen today
@@ -542,17 +569,27 @@ jobs:
         shell: bash
         env:
           ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
         run: |
           set -euo pipefail
           cd "$IOS_DIR"
           ARCHIVE="$RUNNER_TEMP/airtrack.xcarchive"; EXPORT_DIR="$RUNNER_TEMP/airtrack-export"; OPTS="$RUNNER_TEMP/airtrack-export.plist"; LOG="$RUNNER_TEMP/archive.log"
           rm -rf "$ARCHIVE" "$EXPORT_DIR"; mkdir -p "$EXPORT_DIR"
+          # The preview's key is the one airtrack-deploy.yml gives its Worker: derived from the same seed.
+          WHERE=(); WANT_SERVER=''
+          if [[ "$SERVER" == preview ]]; then
+            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
+            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+            echo "::add-mask::$PREVIEW_KEY"
+            WANT_SERVER="https://$PREVIEW_DOMAIN"
+            WHERE=(AIRTRACK_SERVER="$WANT_SERVER" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
+          fi
           # project.yml hands AIRTRACK_*_PROFILE to the target each belongs to.
           xcodebuild archive -project AirTrack.xcodeproj -scheme AirTrack -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" \
             MARKETING_VERSION="$VERSION_INPUT" CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
             CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM="$ASC_TEAM_ID" CODE_SIGN_IDENTITY='Apple Distribution' \
-            AIRTRACK_APP_PROFILE="$APP_PROFILE" AIRTRACK_WIDGET_PROFILE="$WIDGET_PROFILE" > "$LOG" 2>&1 \
+            AIRTRACK_APP_PROFILE="$APP_PROFILE" AIRTRACK_WIDGET_PROFILE="$WIDGET_PROFILE" ${WHERE[@]+"${WHERE[@]}"} > "$LOG" 2>&1 \
             || { bash "$RUNNER_TEMP/errors.sh" "$LOG"; echo '::error::Archive failed.'; exit 1; }
           python3 - "$OPTS" <<'PY'
           import os, plistlib, sys
@@ -584,6 +621,13 @@ jobs:
             [[ "$(plutil -extract UIDeviceFamily json -o - "$b/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
           done
           if ls "$APP"/demo-*.json > /dev/null 2>&1; then echo '::error::Demo data must not ship.'; exit 65; fi
+          # The service asked for, in the app and in its widgets, and a key only where it was asked for.
+          for b in "$APP" "$WIDGET"; do
+            GOT_SERVER="$(pb AirTrackServer "$b" 2>/dev/null || true)"; GOT_KEY="$(pb AirTrackPreviewKey "$b" 2>/dev/null || true)"
+            [[ "$GOT_SERVER" == "$WANT_SERVER" ]] || { echo '::error::The build does not talk to the service asked for.'; exit 65; }
+            if [[ "$SERVER" == preview ]]; then [[ "$GOT_KEY" == "$PREVIEW_KEY" ]]; else [[ -z "$GOT_KEY" ]]; fi || { echo '::error::The preview key is in the wrong kind of build.'; exit 65; }
+          done
+          echo "Service: $SERVER"
           rm -rf "$V"
           echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
           echo "Signed IPA: $(du -h "$IPA" | cut -f1)"
