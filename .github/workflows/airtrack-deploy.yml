@@ -24,6 +24,9 @@
 #   swimtest-compare : read-only for the recorder: builds and ships the image of ref and runs its comparison once in a
 #                container of its own (the recording against the landings the site saw). Numbers only.
 #   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
+#   swimtest-sample : read-only: the recorded messages of about one flight in twenty-five, for writing the
+#                reader against real messages. They leave the job only as an artifact encrypted to the public
+#                key given as artifact_key; nothing of them is printed. The one artifact this workflow makes.
 #
 # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
 # when that name already belongs to any other service.
@@ -35,7 +38,7 @@
 # touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
 # published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
 # the steps that need them; VM host, account id, zone id and database id are masked; tool
-# output goes to files and only allow-listed lines are printed; no artifacts.
+# output goes to files and only allow-listed lines are printed; no artifacts but the encrypted sample of swimtest-sample.
 name: AirTrack deploy
 
 run-name: AirTrack deploy · ${{ github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', inputs.mode, inputs.ref) }}
@@ -44,15 +47,20 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-compare | swimtest-stop'
+        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-compare | swimtest-stop | swimtest-sample'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop]
+        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop, swimtest-sample]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
         default: main
+        type: string
+      artifact_key:
+        description: 'swimtest-sample only: base64 of a PEM public key. The sample is encrypted to it.'
+        required: false
+        default: ''
         type: string
   push:
     branches: [main]
@@ -100,7 +108,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -343,7 +351,7 @@ jobs:
   vm:
     name: VM facts
     needs: request
-    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-compare","swimtest-stop"]'), needs.request.outputs.mode)
+    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-compare","swimtest-stop","swimtest-sample"]'), needs.request.outputs.mode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -732,6 +740,46 @@ jobs:
             echo "compare_exit=$rc"
             R=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null || true)
             [ "$R" = "airtrack-swimtest:$S" ] || $D rmi "airtrack-swimtest:$S" >/dev/null 2>&1; echo compare_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The messages pass this runner in a file and leave it encrypted; vm.sh prints none of their lines.
+      - name: Sample (encrypted)
+        if: env.MODE == 'swimtest-sample'
+        shell: bash
+        env:
+          ARTIFACT_KEY: ${{ inputs.artifact_key }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ARTIFACT_KEY" ]] || { echo '::error::artifact_key is required'; exit 64; }
+          work="$RUNNER_TEMP/sample"; mkdir -p "$work/enc"; cd "$work"
+          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
+          openssl pkey -pubin -in key.pem -noout || { echo '::error::artifact_key is not a public key'; exit 64; }
+          remote=$(cat <<'REMOTE'
+          I=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null) || { echo sample=no_recorder; exit 7; }
+          $D run --rm --read-only --network none --cpus 0.5 --memory 256m --pids-limit 64 --cap-drop ALL \
+            --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro --entrypoint sh "$I" -c \
+            'zcat /data/swim/*.jsonl.gz 2>/dev/null | grep -E "flightRef=.{1,2}[0-9]*7[0-3][^0-9]" | gzip -9 | base64' | sed "s/^/B64 /"
+          echo sample=sent
+          REMOTE
+          )
+          T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "$remote" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep '^B64 ' "$RUNNER_TEMP/ssh/out" | cut -c5- | base64 -d > sample.jsonl.gz
+          : > "$RUNNER_TEMP/ssh/out"
+          echo "sample_lines=$(zcat sample.jsonl.gz | wc -l) sample_kb=$(( $(stat -c %s sample.jsonl.gz) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+          openssl rand -hex 32 > pass
+          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -in sample.jsonl.gz -out enc/data.bin
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
+          rm -f sample.jsonl.gz pass key.pem
+
+      - name: Upload the encrypted sample
+        if: env.MODE == 'swimtest-sample'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airtrack-feed-sample
+          path: ${{ runner.temp }}/sample/enc
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Stop
         if: env.MODE == 'swimtest-stop'
