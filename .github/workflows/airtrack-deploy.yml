@@ -28,6 +28,14 @@
 #                that were cancelled or diverted, for writing the
 #                reader against real messages. They leave the job only as an artifact encrypted to the public
 #                key given as artifact_key; nothing of them is printed. The one artifact this workflow makes.
+#   feed-replay : read-only for the recording: builds the timetable maker (apps/feed) of ref, runs its selftests,
+#                ships it and has it read the last two days of the recording once, in a container of its own.
+#                Prints totals per airport, and the site's own comparison of the planned times with its timetable.
+#   feed       : the same image as the service `airtrack-feed`: it takes the recorder's place on the queue (one
+#                consumer), reads the recording, follows the feed and sends each airport's timetable to the
+#                preview site. Private: nothing of it is public. If it does not connect, the recorder comes back.
+#   feed-status : read-only: state, health, memory, the last counts and totals.
+#   feed-stop  : removes the container `airtrack-feed` (image and volume stay). `swimtest` brings the recorder back.
 #
 # Owner 2026-12-22: public address air.readori.com, personal non-commercial use, noindex. The deploy stops
 # when that name already belongs to any other service.
@@ -48,11 +56,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | stop | swimtest | swimtest-status | swimtest-compare | swimtest-stop | swimtest-sample'
+        description: 'all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay]'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop, swimtest-sample]
+        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop, swimtest-sample, feed, feed-status, feed-stop, feed-replay]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
@@ -78,6 +86,8 @@ env:
   WORKER_NAME: airtrack
   D1_NAME: airtrack
   PUBLIC_DOMAIN: air.readori.com
+  # The private preview of the next version: its own Worker and database, every request needs its key.
+  PREVIEW_DOMAIN: air-preview.readori.com
   ZONE_NAME: readori.com
   D1_PLACEHOLDER: 00000000-0000-0000-0000-000000000000
   CLOUDFLARED_VERSION: 2026.10.3
@@ -109,7 +119,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample|feed|feed-status|feed-stop|feed-replay)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -352,7 +362,7 @@ jobs:
   vm:
     name: VM facts
     needs: request
-    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-compare","swimtest-stop","swimtest-sample"]'), needs.request.outputs.mode)
+    if: contains(fromJSON('["all","collector","status","stop","swimtest","swimtest-status","swimtest-compare","swimtest-stop","swimtest-sample","feed","feed-status","feed-stop","feed-replay"]'), needs.request.outputs.mode)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -455,7 +465,7 @@ jobs:
         name: Remove the SSH material
         if: always()
         shell: bash
-        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/collector.env"
+        run: rm -rf "$RUNNER_TEMP/ssh" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/collector.env" "$RUNNER_TEMP/feed.env"
 
   collector:
     name: Collector (${{ needs.vm.outputs.arch }})
@@ -808,4 +818,206 @@ jobs:
         if: always()
         shell: bash
         run: rm -f "$RUNNER_TEMP/swimtest.env"
+      - *cleanup
+
+  feed:
+    name: Feed (${{ needs.request.outputs.mode }})
+    needs: [request, vm]
+    if: startsWith(needs.request.outputs.mode, 'feed') && needs.vm.result == 'success'
+    runs-on: ${{ needs.vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ needs.vm.outputs.arch }}
+      MODE: ${{ needs.request.outputs.mode }}
+      # Only key=value lines pass vm.sh. The service writes its totals as such lines; the receiver's are reshaped.
+      REPORT: >-
+        x=$($D inspect -f "{{.State.Status}}" airtrack-feed 2>/dev/null || true);
+        echo "feed_state=${x:-absent}";
+        if [ -n "$x" ]; then
+        echo "feed_health=$($D inspect -f "{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}" airtrack-feed)";
+        echo "feed_restarts=$($D inspect -f "{{.RestartCount}}" airtrack-feed)";
+        echo "feed_started=$($D inspect -f "{{.State.StartedAt}}" airtrack-feed | cut -c1-19)";
+        echo "feed_mem=$($D stats --no-stream --format "{{.MemUsage}}" airtrack-feed | tr -d " ")";
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^connection=" | tail -2 | tr "=" ":" | sed "s/^/swim_log=/";
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^documents=" | tail -2 | while read -r l; do
+        echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
+        echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^replay_[a-z_]+=" | tail -4;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -22;
+        echo "swim_disk_mb=$($D exec airtrack-feed du -sm /data/swim 2>/dev/null | cut -f1)";
+        fi
+    steps:
+      - name: Checkout private source
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/AirTrack
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      # The image holds the receiver (Java) and the maker of the timetables (Node); each proves itself offline.
+      - name: Build the image and run its offline selftests
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha="$(git -C source rev-parse --short=12 HEAD)"; [[ $sha =~ ^[0-9a-f]{12}$ ]]
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          docker build --platform "linux/$ARCH" --pull -f source/apps/feed/Dockerfile -t "airtrack-feed:$sha" source > "$RUNNER_TEMP/build.log" 2>&1 \
+            || { echo '::error::image build failed (log stays on the runner)'; { grep -oE 'ERROR: [a-z ]{0,60}|failed to [a-z ]{0,60}' "$RUNNER_TEMP/build.log" || true; } | sort -u | head -5; exit 1; }
+          offline=(docker run --rm --network none --read-only --tmpfs /tmp:size=16m --cap-drop ALL --security-opt no-new-privileges)
+          "${offline[@]}" "airtrack-feed:$sha" selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::selftest failed'; exit 1; }
+          grep -qx 'selftest ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::selftest failed'; exit 1; }
+          "${offline[@]}" --entrypoint java "airtrack-feed:$sha" -jar /app/swimtest.jar selftest > "$RUNNER_TEMP/selftest.log" 2>&1 || { echo '::error::receiver selftest failed'; exit 1; }
+          grep -qx 'selftest=ok' "$RUNNER_TEMP/selftest.log" || { echo '::error::receiver selftest failed'; exit 1; }
+          echo "image=ok sha=$sha size_mb=$(( $(docker image inspect -f '{{.Size}}' "airtrack-feed:$sha") / 1048576 )) selftests=ok" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # After the build, so that a run without the settings still proves the image.
+      - name: Read the settings
+        if: env.MODE == 'feed'
+        shell: bash
+        env:
+          SWIM_URL: ${{ secrets.AIRTRACK_SWIM_URL }}
+          SWIM_VPN: ${{ secrets.AIRTRACK_SWIM_VPN }}
+          SWIM_QUEUE: ${{ secrets.AIRTRACK_SWIM_QUEUE }}
+          SWIM_USER: ${{ secrets.AIRTRACK_SWIM_USER }}
+          SWIM_PASSWORD: ${{ secrets.AIRTRACK_SWIM_PASSWORD }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          missing=''
+          for n in SWIM_URL SWIM_VPN SWIM_QUEUE SWIM_USER SWIM_PASSWORD; do
+            v="${!n}"; v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+            [[ -n "$v" ]] || missing="$missing AIRTRACK_$n"
+            [[ "$v" != *$'\n'* ]] || { echo "::error::AIRTRACK_$n has more than one line"; exit 78; }
+            printf -v "$n" '%s' "$v"
+          done
+          [[ -z "$missing" ]] || { echo "::error::repository secrets not set:$missing"; exit 78; }
+          [[ "$SWIM_URL" =~ ^tcps://[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] || { echo '::error::AIRTRACK_SWIM_URL must look like tcps://host:port'; exit 78; }
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview site token'; exit 78; }
+          # The preview site holds the same token (job preview): derived, so that neither job has to pass it on.
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$token"
+          umask 077
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=private\n' \
+            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" "$PREVIEW_DOMAIN" "$token" > "$RUNNER_TEMP/feed.env"
+          echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - *cloudflared
+      - *ssh
+
+      - name: Ship the image
+        if: env.MODE == 'feed' || env.MODE == 'feed-replay'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          docker save "airtrack-feed:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
+          vm "S=$SHA"'; $D image inspect "airtrack-feed:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
+
+      # One consumer on the queue: the recorder is stopped first, and started again when this does not connect.
+      # Started without a restart policy: a refused login must not be repeated against the account.
+      - name: Start the container
+        if: env.MODE == 'feed'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
+          vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/feed.env; echo env=staged' < "$RUNNER_TEMP/feed.env"
+          rm -f "$RUNNER_TEMP/feed.env"
+          T=1000 vm "S=$SHA"'
+            $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
+            had=$($D inspect -f "{{.State.Running}}" airtrack-swimtest 2>/dev/null || true)
+            $D stop -t 20 airtrack-swimtest >/dev/null 2>&1
+            $D rm -f airtrack-feed >/dev/null 2>&1
+            back() { if [ "$had" = true ]; then $D start airtrack-swimtest >/dev/null 2>&1 && echo recorder=back; fi; }
+            rc=0
+            $D run -d --name airtrack-feed --restart no --read-only --tmpfs /tmp:size=16m \
+              --cpus 1 --memory 640m --pids-limit 192 --cap-drop ALL --security-opt no-new-privileges \
+              --log-opt max-size=1m --log-opt max-file=3 -v airtrack-swimtest-data:/data \
+              --env-file ~/airtrack/feed.env "airtrack-feed:$S" >/dev/null || rc=$?
+            rm -f ~/airtrack/feed.env
+            [ $rc -eq 0 ] || { echo feed=not_started; back; exit 7; }
+            l=""
+            # It reads the recording before it connects, which takes minutes.
+            for i in $(seq 1 160); do
+              sleep 5
+              l=$($D logs airtrack-feed 2>&1 | grep -E "^connection=" | tail -1)
+              [ -n "$l" ] && break
+              [ "$($D inspect -f "{{.State.Running}}" airtrack-feed 2>/dev/null)" = true ] || break
+            done
+            echo "swim_log=$(echo "${l:-connection=silent}" | tr "=" ":")"
+            if [ "$l" = "connection=open" ]; then
+              $D update --restart on-failure:5 airtrack-feed >/dev/null; echo feed=started
+              $D rm -f airtrack-swimtest >/dev/null 2>&1; echo recorder=removed
+            else
+              $D rm -f airtrack-feed >/dev/null 2>&1; echo feed=removed; back; exit 7
+            fi
+            $D image ls airtrack-feed --format "airtrack-feed:{{.Tag}}" | grep -vxF "airtrack-feed:$S" | xargs -r $D rmi >/dev/null 2>&1; echo old_images=removed'
+
+      # A container of its own: whoever holds the connection is left alone. The volume is read-only here.
+      - name: Replay (totals only)
+        if: env.MODE == 'feed-replay'
+        shell: bash
+        env:
+          SHA: ${{ steps.build.outputs.sha }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          # The operator token (derived as in the cloudflare job) opens the site's own comparison with its timetable.
+          token="$(python3 -c 'import hashlib,hmac,os;s=os.environ["SEED"].strip().encode();print(hmac.new(s,b"airtrack operator token v1",hashlib.sha256).hexdigest() if s else "")')"
+          [[ -z "$token" ]] || echo "::add-mask::$token"
+          printf 'COMPARE_TOKEN=%s\nCOMPARE_API=https://%s/api/v1\nREPLAY_HOURS=48\n' "$token" "$PUBLIC_DOMAIN" \
+            | bash "$RUNNER_TEMP/ssh/vm.sh" 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/feedreplay.env; echo env=staged'
+          T=1200 bash "$RUNNER_TEMP/ssh/vm.sh" "S=$SHA"'
+            $D rm -f airtrack-feedreplay >/dev/null 2>&1
+            rc=0
+            $D run --rm --name airtrack-feedreplay --read-only --tmpfs /tmp:size=16m --cpus 1 --memory 768m --pids-limit 128 \
+              --cap-drop ALL --security-opt no-new-privileges -v airtrack-swimtest-data:/data:ro \
+              --env-file ~/airtrack/feedreplay.env "airtrack-feed:$S" replay 2>/dev/null || rc=$?
+            rm -f ~/airtrack/feedreplay.env
+            echo "replay_exit=$rc"
+            R=$($D inspect -f "{{.Config.Image}}" airtrack-feed 2>/dev/null || true)
+            [ "$R" = "airtrack-feed:$S" ] || $D rmi "airtrack-feed:$S" >/dev/null 2>&1; echo replay_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Stop
+        if: env.MODE == 'feed-stop'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-feed >/dev/null 2>&1; echo stopped=airtrack-feed' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Report (counts only)
+        if: env.MODE != 'feed-replay'
+        shell: bash
+        env:
+          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
+          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          [[ "$MODE" != feed ]] || sleep 150
+          T=180 bash "$RUNNER_TEMP/ssh/vm.sh" "$REPORT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Remove the settings file
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/feed.env"
       - *cleanup
