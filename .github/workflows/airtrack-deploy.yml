@@ -41,6 +41,8 @@
 #                derived here, set as a Worker secret and never printed; without it the answer is 401. The
 #                timetables are what `feed` sends; aircraft positions arrive when the collector mirrors to it.
 #   preview-status : read-only: the checks of `preview`, and how old each airport's timetable is.
+#   preview-shots : read-only: pictures of the preview's pages in a browser, let in by the tester's link. They show
+#                flights, so they leave this runner only encrypted to the key given as artifact_key (kept one day).
 #
 # mirror (collector, all): `on` has the collector send every collection to the preview as well, `off` stops
 # that, `keep` leaves it as the running container has it. One collection, two readers: no more requests.
@@ -55,7 +57,8 @@
 # touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
 # published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
 # the steps that need them; VM host, account id, zone id and database id are masked; tool
-# output goes to files and only allow-listed lines are printed; no artifacts but the encrypted sample of swimtest-sample.
+# output goes to files and only allow-listed lines are printed; no artifacts but the encrypted ones of swimtest-sample
+# and preview-shots.
 name: AirTrack deploy
 
 run-name: AirTrack deploy · ${{ github.event_name == 'push' && 'request (ci-requests/airtrack-deploy.env)' || format('{0} · {1}', inputs.mode, inputs.ref) }}
@@ -64,18 +67,18 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay] | preview[-status]'
+        description: 'all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay] | preview[-status|-shots]'
         required: true
         default: status
         type: choice
-        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop, swimtest-sample, feed, feed-status, feed-stop, feed-replay, preview, preview-status]
+        options: [all, cloudflare, collector, status, stop, swimtest, swimtest-status, swimtest-compare, swimtest-stop, swimtest-sample, feed, feed-status, feed-stop, feed-replay, preview, preview-status, preview-shots]
       ref:
         description: 'Private readori/AirTrack branch, tag, or SHA (all / cloudflare / collector)'
         required: true
         default: main
         type: string
       artifact_key:
-        description: 'swimtest-sample only: base64 of a PEM public key. The sample is encrypted to it.'
+        description: 'swimtest-sample, preview-shots: base64 of a PEM public key. The artifact is encrypted to it.'
         required: false
         default: ''
         type: string
@@ -136,7 +139,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample|feed|feed-status|feed-stop|feed-replay|preview|preview-status)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample|feed|feed-status|feed-stop|feed-replay|preview|preview-status|preview-shots)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -398,7 +401,7 @@ jobs:
           clean: true
 
       - name: Set up Node.js 22
-        if: env.MODE == 'preview'
+        if: env.MODE == 'preview' || env.MODE == 'preview-shots'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
@@ -565,6 +568,124 @@ jobs:
           fi
           rm -f "$RUNNER_TEMP/body" "$RUNNER_TEMP/head"
           [[ $fail == 0 ]] || { echo '::error::preview checks failed'; exit 1; }
+
+      # The browser is let in the way a tester is, by the link, so the key goes to this site and to no other.
+      - name: Pictures of the pages (encrypted)
+        if: env.MODE == 'preview-shots'
+        shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+          ARTIFACT_KEY: ${{ inputs.artifact_key }}
+        run: |
+          set -euo pipefail
+          [[ -n "$ARTIFACT_KEY" ]] || { echo '::error::artifact_key is required'; exit 64; }
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the preview key'; exit 78; }
+          work="$RUNNER_TEMP/pictures"; mkdir -p "$work/enc" "$work/shots"; cd "$work"
+          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
+          openssl pkey -pubin -in key.pem -noout || { echo '::error::artifact_key is not a public key'; exit 64; }
+          PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$PREVIEW_KEY"
+          npm init -y > /dev/null
+          npm install --silent --no-audit --no-fund playwright@1.63.0 > install.log 2>&1 || { echo '::error::could not install the browser driver'; exit 1; }
+          npx playwright install --with-deps chromium > browser.log 2>&1 || { echo '::error::could not install the browser'; exit 1; }
+          cat > tour.mjs <<'TOUR'
+          import { chromium } from 'playwright';
+          import { writeFileSync } from 'node:fs';
+
+          const site = process.env.SITE_URL;
+          const key = process.env.PREVIEW_KEY;
+          const out = process.env.OUT;
+          const notes = [];
+          let shots = 0, failed = 0, errors = 0, bad = 0;
+          const phone = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
+          const desk = { viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 };
+          const browser = await chromium.launch();
+
+          async function visit(name, size, locale, pages, scheme = 'light') {
+            const context = await browser.newContext({ ...size, locale, timezoneId: 'America/Los_Angeles', colorScheme: scheme });
+            const page = await context.newPage();
+            page.on('console', (m) => { if (m.type() === 'error') { errors++; notes.push(`${name} console: ${m.text().slice(0, 300)}`); } });
+            page.on('pageerror', (e) => { errors++; notes.push(`${name} error: ${String(e).slice(0, 300)}`); });
+            page.on('response', (r) => {
+              const u = new URL(r.url());
+              if (r.status() >= 400 && u.pathname !== '/unlock') { bad++; notes.push(`${name} ${r.status()} ${u.host}${u.pathname}`); }
+            });
+            let flight = null;
+            try {
+              const first = await page.goto(`${site}/unlock?key=${key}`, { waitUntil: 'load' });
+              if (!first || first.status() !== 200) throw new Error(`the link answered ${first?.status()}`);
+            } catch (e) {
+              failed++; notes.push(`${name} link: ${String(e).replaceAll(key, '<key>').slice(0, 200)}`);
+              await context.close();
+              return;
+            }
+            for (const [label, path, steps = 1] of pages) {
+              try {
+                if (path === '@flight' && !flight) { notes.push(`${name} ${label}: no flight was linked`); continue; }
+                const started = Date.now();
+                await page.goto(site + (path === '@flight' ? flight : path), { waitUntil: 'load' });
+                await page.waitForTimeout(4500);
+                const facts = await page.evaluate(() => ({
+                  height: document.documentElement.scrollHeight,
+                  wide: document.documentElement.scrollWidth - window.innerWidth,
+                  rows: document.querySelectorAll('tbody tr').length,
+                  title: document.title,
+                  flight: document.querySelector('a[href^="/flight/"]')?.getAttribute('href') ?? null,
+                }));
+                flight ??= facts.flight;
+                notes.push(`${name} ${label}: "${facts.title}" height ${facts.height}, sideways ${facts.wide}, table rows ${facts.rows}, ${Date.now() - started - 4500} ms`);
+                for (let i = 0; i < steps; i++) {
+                  const y = i * (size.viewport.height - 140);
+                  if (i > 0 && y >= facts.height - 300) break;
+                  await page.evaluate((top) => window.scrollTo(0, top), y);
+                  await page.waitForTimeout(500);
+                  await page.screenshot({ path: `${out}/${name}-${label}${i ? `-${i}` : ''}.jpg`, type: 'jpeg', quality: 80 });
+                  shots++;
+                }
+              } catch (e) {
+                failed++; notes.push(`${name} ${label}: ${String(e).replaceAll(key, '<key>').slice(0, 200)}`);
+              }
+            }
+            await context.close();
+          }
+
+          const whole = (a) => [
+            [`${a}`, `/airport/${a}`, 5], [`${a}-arrivals`, `/airport/${a}/arrivals`, 3], [`${a}-departures`, `/airport/${a}/departures`, 3],
+            [`${a}-pickup`, `/airport/${a}/pickup`, 2], [`${a}-status`, `/airport/${a}/status`, 3],
+          ];
+          const short = (a) => [[`${a}`, `/airport/${a}`, 3], [`${a}-arrivals`, `/airport/${a}/arrivals`, 2], [`${a}-departures`, `/airport/${a}/departures`, 2]];
+          await visit('phone-zh', phone, 'zh-CN', [
+            ...whole('LAX'), ['flight', '@flight', 2], ...whole('BUR'), ...short('LGB'), ...short('SNA'), ...short('ONT'),
+            ['about', '/about/data', 6], ['privacy', '/privacy', 3], ['more', '/more', 2],
+          ]);
+          await visit('phone-en', phone, 'en-US', [...short('BUR'), ['about', '/about/data', 6], ['LAX', '/airport/LAX', 3]]);
+          await visit('phone-es', phone, 'es-US', [...short('ONT'), ['about', '/about/data', 6]]);
+          await visit('phone-dark', phone, 'zh-CN', [...short('SNA'), ['LAX-arrivals', '/airport/LAX/arrivals', 2]], 'dark');
+          await visit('desk-zh', desk, 'zh-CN', [
+            ...whole('LAX').map(([l, p]) => [l, p, 2]), ['flight', '@flight', 1], ...short('BUR'), ['BUR-status', '/airport/BUR/status', 2], ['about', '/about/data', 3],
+          ]);
+          await visit('desk-en', desk, 'en-US', [...short('SNA'), ['LAX', '/airport/LAX', 2]]);
+          await browser.close();
+          writeFileSync(`${out}/notes.txt`, notes.join('\n') + '\n');
+          console.log(`web_shots=${shots} web_pages_failed=${failed} web_console_errors=${errors} web_bad_responses=${bad}`);
+          TOUR
+          SITE_URL="https://$PREVIEW_DOMAIN" PREVIEW_KEY="$PREVIEW_KEY" OUT="$work/shots" node tour.mjs > tour.log 2>&1 || echo 'web_tour=failed' | tee -a "$GITHUB_STEP_SUMMARY"
+          { grep -E '^web_[a-z_]+=[0-9]+( web_[a-z_]+=[0-9]+)*$' tour.log || echo 'web_shots=unreadable'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          if grep -rqF "$PREVIEW_KEY" shots/notes.txt 2>/dev/null; then echo '::error::the key is in the notes'; rm -rf shots; exit 1; fi
+          openssl rand -hex 32 > pass
+          tar czf - shots | openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -out enc/data.bin
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
+          rm -rf pass key.pem shots tour.log
+          echo "artifact_kb=$(( $(stat -c %s enc/data.bin) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the encrypted pictures
+        if: env.MODE == 'preview-shots'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: airtrack-preview-pictures
+          path: ${{ runner.temp }}/pictures/enc
+          retention-days: 1
+          if-no-files-found: error
 
   vm:
     name: VM facts
