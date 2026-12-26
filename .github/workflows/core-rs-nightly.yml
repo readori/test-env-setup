@@ -1,0 +1,66 @@
+# Slow tests of the private Rust core, once a night (about 40 minutes of
+# tests plus a release build). Same safety rules as core-rs-ci.yml: the source
+# repository is only in a secret and masked, actions are pinned to a commit,
+# nothing is uploaded, no pull_request triggers, no deploy credentials.
+#
+# It tests the commit requested last in ci-requests/core-rs.env (REF=). GitHub
+# stops scheduled runs after 60 days without activity in this repository.
+name: Rust core nightly
+
+on:
+  schedule:
+    - cron: '41 9 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: core-rs-nightly
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: 0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  slow:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Mask names
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Read the commit requested last
+        id: request
+        env:
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/core-rs.env
+        run: |
+          set -euo pipefail
+          # Public file of this repository, read as plain text, never executed.
+          REF="$(curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" | sed -n 's/^REF=//p' | head -n 1 | tr -d '\r')"
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF must be a full commit SHA.'; exit 64; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          echo "- Ref: \`$REF\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Checkout source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ steps.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Slow tests
+        working-directory: source/core
+        run: |
+          set -o pipefail
+          rustup toolchain install || rustup show
+          tools/test-slow.sh nightly 2>&1 \
+            | grep -a -v -E '^\s+Running |^\s+Compiling |^\s+Downloaded |^test .* \.\.\. ok$|^running [0-9]+ tests?$|^$' \
+            | cut -c1-2000 | tail -n 1500
