@@ -549,15 +549,24 @@ jobs:
           set -euo pipefail
           OUT="$RUNNER_TEMP/shots"; rm -rf "$OUT"; mkdir -p "$OUT"
           UDID="$(xcrun simctl list devices available -j | python3 -c '
-          import json,sys
+          import json,re,sys
           d=json.load(sys.stdin)["devices"]; best=None
           for rt,l in d.items():
-              if "iOS-" not in rt: continue
-              v=tuple(int(x) for x in rt.split("iOS-")[1].split("-"))
+              # Only the runtimes named by their version (…SimRuntime.iOS-27-3): another image lists other keys too.
+              m=re.search(r"SimRuntime\.iOS-(\d+(?:-\d+)*)$", rt)
+              if not m: continue
+              v=tuple(int(x) for x in m.group(1).split("-"))
               for x in l:
                   if x["name"] in ("iPhone 17 Pro","iPhone 16 Pro"):
                       k=(v,x["name"]); best=max(best or (k,""),(k,x["udid"]))
-          print(best[1])')"
+          print(best[1] if best else "")')"
+          if [[ -z "$UDID" ]]; then
+            # An image without a ready device of that name: one is made on its newest iOS runtime.
+            RT="$(xcrun simctl list runtimes available -j | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x.get("platform")=="iOS" or x["identifier"].rsplit(".",1)[-1].startswith("iOS-")]; r.sort(key=lambda x: tuple(int(p) for p in x["version"].split("."))); print(r[-1]["identifier"] if r else "")')"
+            [[ -n "$RT" ]] || { echo '::error::No iOS simulator runtime on this runner.'; xcrun simctl list runtimes; exit 69; }
+            UDID="$(xcrun simctl create 'AirTrack iPhone 17 Pro' 'iPhone 17 Pro' "$RT" 2>/dev/null || xcrun simctl create 'AirTrack iPhone 16 Pro' 'iPhone 16 Pro' "$RT")"
+          fi
+          echo "Simulator: $(xcrun simctl list devices | grep -F "$UDID" | sed -E 's/ \([0-9A-F-]{36}\).*//' | head -1 | xargs) · $(xcrun simctl list devices -j | python3 -c 'import json,sys; u=sys.argv[1]; d=json.load(sys.stdin)["devices"]; print(next((k.rsplit(".",1)[-1] for k,l in d.items() if any(x["udid"]==u for x in l)),"?"))' "$UDID")"
           xcrun simctl boot "$UDID"; xcrun simctl bootstatus "$UDID" -b > /dev/null
           xcrun simctl status_bar "$UDID" override --time '16:30' --batteryState charged --batteryLevel 100 --cellularBars 4 --wifiBars 3
           xcrun simctl install "$UDID" "$APP"
