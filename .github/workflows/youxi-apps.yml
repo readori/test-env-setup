@@ -416,7 +416,7 @@ jobs:
       PRIVATE_SOURCE_PATH: "source"
       EXPECTED_BUNDLE_ID: "com.readori.youxi"
       BUNDLE_ID_NAME: "Youxi"
-      XCODE_MAJOR_WANTED: "26"
+      XCODE_VERSION_WANTED: "27.3"
       MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
       MATCH_GIT_BRANCH: "main"
       FASTLANE_VERSION: "2.238.0"
@@ -427,7 +427,7 @@ jobs:
       VERSION_INPUT: "${{ inputs.version }}"
       BUILD_NUMBER_INPUT: "${{ inputs.build_number }}"
     name: Build youxi iOS
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 75
 
     steps:
@@ -497,21 +497,29 @@ jobs:
           cache: npm
           cache-dependency-path: ${{ env.PRIVATE_SOURCE_PATH }}/package-lock.json
 
-      - name: Select Xcode 26.x
+      - name: Select Xcode 27.3
         shell: bash
         run: |
           set -euo pipefail
+          # Exactly XCODE_VERSION_WANTED (27.3 or 27.3.x), never a beta. No fallback to another version.
           XCODE_APP=''; BEST=''
           for app in /Applications/Xcode*.app; do
             [[ -d "$app/Contents/Developer" ]] || continue
             case "$app" in *[Bb]eta*) continue ;; esac
             v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
-            [[ "${v%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            [[ "$v" == "$XCODE_VERSION_WANTED" || "$v" == "$XCODE_VERSION_WANTED".* ]] || continue
             if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then BEST="$v"; XCODE_APP="$app"; fi
           done
-          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
+          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_VERSION_WANTED} on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          # The SDK this Xcode really ships. The linker stamps it into every binary (LC_BUILD_VERSION);
+          # the build steps below read the stamp back and fail if it differs. The stamp is never edited by hand.
+          IOS_SDK_ACTUAL="$(xcrun --sdk iphoneos --show-sdk-version)"
+          SIM_SDK_ACTUAL="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          echo "iOS SDK: $IOS_SDK_ACTUAL · Simulator SDK: $SIM_SDK_ACTUAL"
+          [[ "$IOS_SDK_ACTUAL" == "$XCODE_VERSION_WANTED" ]] || { echo "::error::Xcode $BEST ships iOS SDK $IOS_SDK_ACTUAL, expected $XCODE_VERSION_WANTED."; exit 69; }
+          echo "IOS_SDK_ACTUAL=$IOS_SDK_ACTUAL" >> "$GITHUB_ENV"; echo "SIM_SDK_ACTUAL=$SIM_SDK_ACTUAL" >> "$GITHUB_ENV"
 
       - name: Install npm dependencies and sync web build into the iOS project
         if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
@@ -548,6 +556,12 @@ jobs:
           BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
           [[ "$BID" == "$EXPECTED_BUNDLE_ID" ]] || { echo "::error::Bundle ID mismatch: $BID"; exit 65; }
           test -f "$APP/public/index.html" || { echo '::error::App bundle has no public/index.html (web build not embedded).'; exit 65; }
+          # SDK stamp check: what the linker wrote into the executable must be the SDK that was really used.
+          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          STAMP="$(xcrun vtool -show-build "$BIN" | awk '$1=="sdk"{print $2}' | sort -u | paste -sd, -)"
+          echo "Executable SDK stamp: ${STAMP:-none} · actual SDK: $SIM_SDK_ACTUAL · DTSDKName: $(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$APP/Info.plist" 2>/dev/null || echo '?') · DTXcode: $(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$APP/Info.plist" 2>/dev/null || echo '?')"
+          [[ "$STAMP" == "$SIM_SDK_ACTUAL" ]] || { echo "::error::Executable SDK stamp is '${STAMP:-none}', the SDK used is $SIM_SDK_ACTUAL."; exit 65; }
+          echo "SDK_STAMP=$STAMP" >> "$GITHUB_ENV"
           echo "Simulator build OK: $(basename "$APP") · $(du -sh "$APP" | cut -f1)"
 
       - name: Install pinned fastlane
@@ -751,6 +765,12 @@ jobs:
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" == "$EXPECTED_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")" == "$BUILD_NUMBER" ]] || { echo '::error::Build number mismatch'; exit 65; }
           test -f "$APP/public/index.html" || { echo '::error::Web build not embedded'; exit 65; }
+          # SDK stamp check: what the linker wrote into the executable must be the SDK that was really used.
+          BIN="$APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Info.plist")"
+          STAMP="$(xcrun vtool -show-build "$BIN" | awk '$1=="sdk"{print $2}' | sort -u | paste -sd, -)"
+          echo "Executable SDK stamp: ${STAMP:-none} · actual SDK: $IOS_SDK_ACTUAL · DTSDKName: $(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$APP/Info.plist" 2>/dev/null || echo '?') · DTXcode: $(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$APP/Info.plist" 2>/dev/null || echo '?')"
+          [[ "$STAMP" == "$IOS_SDK_ACTUAL" ]] || { echo "::error::Executable SDK stamp is '${STAMP:-none}', the SDK used is $IOS_SDK_ACTUAL."; exit 65; }
+          echo "SDK_STAMP=$STAMP" >> "$GITHUB_ENV"
           rm -rf "$V"
           echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
           echo "Signed IPA: $(basename "$IPA") · $(du -h "$IPA" | cut -f1)"
@@ -787,6 +807,7 @@ jobs:
             echo "- Bundle ID: \`$EXPECTED_BUNDLE_ID\`"
             [[ -n "${SOURCE_SHORT_SHA:-}" ]] && echo "- Source: \`${SOURCE_SHORT_SHA}\`"
             [[ "$MODE" == 'testflight' ]] && echo "- TestFlight: $VERSION_INPUT (${BUILD_NUMBER:-?}) uploaded"
+            [[ -n "${SDK_STAMP:-}" ]] && echo "- Executable SDK stamp: \`$SDK_STAMP\` (read from the binary)"
             echo "- Xcode: \`$(xcodebuild -version | head -1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
