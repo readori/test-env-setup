@@ -17,7 +17,7 @@ on:
           - deploy
           - push-gateway
       mode:
-        description: "android: verify = debug build + tests + lint; bundle = signed .aab; internal = bundle + Play internal track (draft); play-check = open and delete a Play edit | deploy: Deploy mode (default = android verify, deploy deploy-and-migrate)"
+        description: "android: verify = debug build + tests + lint; bundle = signed .aab; internal = bundle + Play internal track (draft); internal-release = publish that internal draft to testers; production-draft = put an uploaded build on production as a draft (not sent for review); play-status = read-only store/track status; listing-upload = store text + graphics from mail-android/play; firebase-probe = read-only FCM permission probe; play-check = open and delete a Play edit | deploy: Deploy mode (default = android verify, deploy deploy-and-migrate)"
         required: false
         type: choice
         options:
@@ -26,6 +26,11 @@ on:
           - bundle
           - internal
           - play-check
+          - internal-release
+          - production-draft
+          - play-status
+          - listing-upload
+          - firebase-probe
           - deploy-and-migrate
           - deploy
         default: default
@@ -110,7 +115,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'android' && (!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"deploy-and-migrate\",\"deploy\"]'), (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode)))) }}"
+    if: "${{ (inputs.task == 'android' && (!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\",\"firebase-probe\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"deploy-and-migrate\",\"deploy\"]'), (inputs.mode == 'default' && 'deploy-and-migrate' || inputs.mode)))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -134,6 +139,21 @@ jobs:
   #   internal   : bundle, then upload it to the Play internal track as a draft release through the
   #                Android Publisher API (PLAY_SERVICE_ACCOUNT_JSON; token masked, key file deleted at once).
   #   play-check : only opens and deletes a Play edit, to check the API accepts com.readori.mail.
+  #   firebase-probe : read-only. Which Firebase/FCM permissions the same service account holds on its
+  #                own Google Cloud project, whether it is a Firebase project, whether the FCM API is on.
+  #                Prints only HTTP codes and Google status names (no project id, token or config).
+  #   play-status : read-only. Store listing languages (text lengths only), graphic counts per type,
+  #                and every track's releases/status; the edit is deleted, nothing changes.
+  #   listing-upload : no build. Replaces the store listing (en-US, zh-CN: title, short and full
+  #                description) and its graphics (icon, feature graphic, phone screenshots) with the
+  #                files under mail-android/play/ at source_ref, in one committed edit. Nothing is
+  #                submitted for review and no release changes.
+  #   production-draft : no build. Puts the version code from version + build_number (already
+  #                uploaded, e.g. by internal) on the production track as a DRAFT release with first
+  #                release notes. Sending it for review stays a separate, deliberate step.
+  #   internal-release : no build. Publishes the internal-track draft whose version code is
+  #                computed from version + build_number (status draft -> completed), so internal
+  #                testers get it. Fails without changing anything if that draft is not on the track.
   #
   # aab_pubkey (bundle only, for the first hand-made upload in Play Console): base64 of an RSA public key
   # PEM. The .aab is encrypted with a random AES-256 key wrapped with that RSA key, and both go up as a
@@ -143,7 +163,7 @@ jobs:
 
   android-android:
     permissions: { contents: read }
-    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && ((inputs.mode == 'default' && 'verify' || inputs.mode) != 'play-check') }}"
+    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\",\"firebase-probe\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && !contains(fromJSON('[\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) && ((inputs.mode == 'default' && 'verify' || inputs.mode) != 'firebase-probe') }}"
     name: Build CloudMail Android
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -293,7 +313,8 @@ jobs:
           grep -q 'android:targetSdkVersion="36"' <<<"$MANIFEST" || { echo '::error::targetSdk is not 36'; exit 1; }
           grep -q 'com.android.vending.BILLING' <<<"$MANIFEST" || { echo '::error::no BILLING permission'; exit 1; }
           if grep -q 'AD_ID' <<<"$MANIFEST"; then echo '::error::AD_ID permission must not be declared'; exit 1; fi
-          ALLOWED='INTERNET|ACCESS_NETWORK_STATE|POST_NOTIFICATIONS|BILLING|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION'
+          # WAKE_LOCK + c2dm RECEIVE come from firebase-messaging (new-mail push).
+          ALLOWED='INTERNET|ACCESS_NETWORK_STATE|POST_NOTIFICATIONS|BILLING|DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION|WAKE_LOCK|RECEIVE'
           EXTRA=$(grep -o 'uses-permission[^>]*android:name="[^"]*"' <<<"$MANIFEST" | sed 's/.*name="//;s/"//;s/.*\.//' | grep -Ev "^($ALLOWED)$" || true)
           [ -z "$EXTRA" ] || { echo "::error::unexpected permissions: $EXTRA"; exit 1; }
           grep -o 'android:versionCode="[^"]*"\|android:versionName="[^"]*"' <<<"$MANIFEST" | head -2
@@ -379,15 +400,36 @@ jobs:
 
   android-play-check:
     permissions: { contents: read }
-    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && ((inputs.mode == 'default' && 'verify' || inputs.mode) == 'play-check') }}"
+    if: "${{ inputs.task == 'android' && !(!contains(fromJSON('[\"verify\",\"bundle\",\"internal\",\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\",\"firebase-probe\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) && contains(fromJSON('[\"play-check\",\"internal-release\",\"production-draft\",\"play-status\",\"listing-upload\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) }}"
+    name: CloudMail Android Play API
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
-      - name: Open and delete a Play edit
+      - name: Checkout store listing files
+        if: (inputs.mode == 'default' && 'verify' || inputs.mode) == 'listing-upload'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/CloudMail
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+          sparse-checkout: mail-android/play
+
+      - name: Play API (${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }})
         env:
           PLAY_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+          MODE: ${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }}
+          VERSION: ${{ inputs.version }}
+          BUILD: ${{ (inputs.build_number || '1') }}
         run: |
           set -euo pipefail
+          if [[ "$MODE" == internal-release || "$MODE" == production-draft ]]; then
+            [[ "$VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || { echo '::error::version must be x.y.z'; exit 64; }
+            VC=$(( BASH_REMATCH[1] * 1000000 + BASH_REMATCH[2] * 10000 + BASH_REMATCH[3] * 100 ))
+            [[ "$BUILD" =~ ^[0-9]+$ ]] && (( BUILD >= 1 && BUILD <= 99 )) || { echo '::error::build_number 1..99'; exit 64; }
+            VC=$(( VC + BUILD ))
+          fi
           umask 077
           SA="$RUNNER_TEMP/sa.json"; printf '%s' "$PLAY_JSON" > "$SA"
           KEY="$RUNNER_TEMP/sa.pem"
@@ -419,8 +461,144 @@ jobs:
           }
           EDIT="$(call POST "$API/edits" -H 'Content-Type: application/json' -d '{}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')" \
             || { echo '::error::Could not open a Play edit.'; exit 1; }
-          call DELETE "$API/edits/$EDIT" > /dev/null || true
-          echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
+          abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
+          if [[ "$MODE" == production-draft ]]; then
+            BODY="$(python3 -c 'import json,sys
+          vc,name=sys.argv[1],sys.argv[2]
+          notes=[{"language":"en-US","text":"First release of CF Mail for Android."},{"language":"zh-CN","text":"CF Mail Android 首个版本。"}]
+          print(json.dumps({"track":"production","releases":[{"name":name,"versionCodes":[vc],"status":"draft","releaseNotes":notes}]}))' "$VC" "$VERSION ($BUILD)")"
+            call PUT "$API/edits/$EDIT/tracks/production" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort "Production track update failed (is version code $VC uploaded?)."
+            call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; production is unchanged.'
+            echo "Production draft created with version code $VC. Not sent for review."
+            exit 0
+          fi
+          if [[ "$MODE" == listing-upload ]]; then
+            PLAY="$GITHUB_WORKSPACE/mail-android/play"
+            UP="https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/com.readori.mail/edits/$EDIT/listings"
+            for LANG in en-US zh-CN; do
+              D="$PLAY/listing/$LANG"
+              BODY="$(python3 -c 'import json,sys,os
+          d,lang=sys.argv[1],sys.argv[2]
+          r=lambda n: open(os.path.join(d,n),encoding="utf-8").read().strip()
+          t,sd,fd=r("title.txt"),r("short_description.txt"),r("full_description.txt")
+          if not (0<len(t)<=30 and 0<len(sd)<=80 and 0<len(fd)<=4000): sys.exit("listing %s out of Play limits: %d/%d/%d" % (lang,len(t),len(sd),len(fd)))
+          print(json.dumps({"language":lang,"title":t,"shortDescription":sd,"fullDescription":fd}))' "$D" "$LANG")" || abort "Listing text for $LANG is missing or too long."
+              call PUT "$API/edits/$EDIT/listings/$LANG" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort "Listing update failed for $LANG."
+              FG="$PLAY/graphics/feature-graphic-en.png"; [[ "$LANG" == zh-CN ]] && FG="$PLAY/graphics/feature-graphic-zh.png"
+              for T in icon featureGraphic phoneScreenshots; do
+                call DELETE "$API/edits/$EDIT/listings/$LANG/$T" > /dev/null || abort "Could not clear $T for $LANG."
+              done
+              call POST "$UP/$LANG/icon?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$PLAY/graphics/icon-512.png" > /dev/null || abort "Icon upload failed ($LANG)."
+              call POST "$UP/$LANG/featureGraphic?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$FG" > /dev/null || abort "Feature graphic upload failed ($LANG)."
+              N=0
+              for SHOT in "$PLAY"/screenshots/phone/*.png; do
+                call POST "$UP/$LANG/phoneScreenshots?uploadType=media" -H 'Content-Type: image/png' --data-binary "@$SHOT" > /dev/null || abort "Screenshot upload failed ($LANG, $(basename "$SHOT"))."
+                N=$((N + 1))
+              done
+              echo "listing $LANG: text, icon, feature graphic, $N phone screenshots staged"
+            done
+            call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; the store listing is unchanged.'
+            echo 'Store listing committed (en-US, zh-CN). Nothing was submitted for review.'
+            exit 0
+          fi
+          if [[ "$MODE" == play-status ]]; then
+            LISTINGS="$(call GET "$API/edits/$EDIT/listings")" || LISTINGS='{}'
+            python3 -c 'import json,sys
+          d=json.loads(sys.argv[1])
+          for l in d.get("listings",[]):
+              print("listing %s: title=%d short=%d full=%d chars" % (l.get("language"), len(l.get("title","")), len(l.get("shortDescription","")), len(l.get("fullDescription",""))))
+          if not d.get("listings"): print("listing: none")' "$LISTINGS"
+            for LANG in $(python3 -c 'import json,sys;print(" ".join(l["language"] for l in json.loads(sys.argv[1]).get("listings",[])))' "$LISTINGS"); do
+              for T in icon featureGraphic phoneScreenshots sevenInchScreenshots tenInchScreenshots; do
+                N="$(call GET "$API/edits/$EDIT/listings/$LANG/$T" | python3 -c 'import json,sys;print(len(json.load(sys.stdin).get("images",[])))' || echo '?')"
+                echo "images $LANG $T: $N"
+              done
+            done
+            DETAILS="$(call GET "$API/edits/$EDIT/details")" || DETAILS='{}'
+            python3 -c 'import json,sys
+          d=json.loads(sys.argv[1]); print("details: defaultLanguage=%s contactEmail=%s contactWebsite=%s" % (d.get("defaultLanguage"), bool(d.get("contactEmail")), bool(d.get("contactWebsite"))))' "$DETAILS"
+            TRACKS="$(call GET "$API/edits/$EDIT/tracks")" || TRACKS='{}'
+            python3 -c 'import json,sys
+          for t in json.loads(sys.argv[1]).get("tracks",[]):
+              rs=t.get("releases",[])
+              print("track %s: %s" % (t.get("track"), "; ".join("%s %s %s" % (r.get("name",""), r.get("versionCodes",[]), r.get("status")) for r in rs) or "empty"))' "$TRACKS"
+            call DELETE "$API/edits/$EDIT" > /dev/null || true
+            exit 0
+          fi
+          if [[ "$MODE" == play-check ]]; then
+            call DELETE "$API/edits/$EDIT" > /dev/null || true
+            echo 'Play edit opened and deleted: the API accepts com.readori.mail.'
+            exit 0
+          fi
+          # internal-release: flip the draft holding $VC to completed; other releases are kept, except
+          # older completed ones, which a new completed release replaces on the track anyway.
+          TRACK="$(call GET "$API/edits/$EDIT/tracks/internal")" || abort 'Could not read the internal track.'
+          BODY="$(python3 -c 'import json,sys
+          t=json.loads(sys.argv[1]); vc=sys.argv[2]; hit=False
+          for r in t.get("releases",[]):
+              if vc in r.get("versionCodes",[]):
+                  if r.get("status")!="draft": sys.exit("version code %s is already %s on internal" % (vc, r.get("status")))
+                  r["status"]="completed"; hit=True
+          if not hit: sys.exit("no internal release holds version code %s" % vc)
+          rel=[r for r in t["releases"] if not (r.get("status")=="completed" and vc not in r.get("versionCodes",[]))]
+          print(json.dumps({"track":"internal","releases":rel}))' "$TRACK" "$VC")" || abort 'Nothing published (see the line above).'
+          call PUT "$API/edits/$EDIT/tracks/internal" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort 'Track update failed.'
+          call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; nothing was published.'
+          echo "Published version code $VC on the internal track (draft -> completed); internal testers can install it."
+
+  android-firebase-probe:
+    permissions: {}
+    if: "${{ inputs.task == 'android' && (inputs.mode == 'default' && 'verify' || inputs.mode) == 'firebase-probe' }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Firebase / FCM probe (read-only)
+        env:
+          SA_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          set -euo pipefail
+          umask 077
+          SA="$RUNNER_TEMP/sa.json"; printf '%s' "$SA_JSON" > "$SA"
+          KEY="$RUNNER_TEMP/sa.pem"
+          read -r EMAIL PID < <(python3 -c 'import json,sys;d=json.load(open(sys.argv[1]));open(sys.argv[2],"w").write(d["private_key"]);print(d["client_email"], d["project_id"])' "$SA" "$KEY")
+          echo "::add-mask::$EMAIL"; echo "::add-mask::$PID"
+          b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+          NOW="$(date +%s)"
+          HDR="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+          CLAIMS="$(printf '{"iss":"%s","scope":"https://www.googleapis.com/auth/cloud-platform https://www.googleapis.com/auth/firebase","aud":"https://oauth2.googleapis.com/token","iat":%s,"exp":%s}' "$EMAIL" "$NOW" "$((NOW + 1800))" | b64url)"
+          SIG="$(printf '%s.%s' "$HDR" "$CLAIMS" | openssl dgst -sha256 -sign "$KEY" -binary | b64url)"
+          rm -f "$KEY" "$SA"
+          TOKEN="$(curl -fsS --max-time 30 https://oauth2.googleapis.com/token \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer' \
+            --data-urlencode "assertion=$HDR.$CLAIMS.$SIG" | python3 -c 'import json,sys;print(json.load(sys.stdin)["access_token"])')" \
+            || { echo '::error::Could not get a Google access token.'; exit 1; }
+          echo "::add-mask::$TOKEN"
+          # prints "<label>: HTTP <code> <google status> <short message without the project id>"
+          probe() {
+            local label="$1" m="$2" u="$3"; shift 3
+            local out code
+            out="$(curl -sS --max-time 60 -X "$m" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -w '\n%{http_code}' "$u" "$@")"
+            code="${out##*$'\n'}"; out="${out%$'\n'*}"
+            python3 -c 'import json,sys
+          label,code,body,pid=sys.argv[1:5]
+          try: d=json.loads(body)
+          except Exception: d={}
+          e=d.get("error") or {}
+          import re
+          msg=re.sub(r"\d{6,}","<n>",(e.get("message") or "").replace(pid,"<project>"))
+          msg=re.sub(r"https?://\S+","<url>",msg)[:200]
+          extra=""
+          if "permissions" in d or label=="iam": extra=" granted=%s" % sorted(d.get("permissions",[]))
+          if label=="firebase-project" and code=="200": extra=" (already a Firebase project)"
+          if label=="fcm-api" and code=="200": extra=" state=%s" % d.get("state")
+          print("%s: HTTP %s %s %s%s" % (label, code, e.get("status",""), msg, extra))' "$label" "$code" "$out" "$PID"
+          }
+          PERMS='{"permissions":["resourcemanager.projects.get","firebase.projects.get","firebase.projects.update","firebase.clients.create","firebase.clients.get","serviceusage.services.enable","serviceusage.services.get","cloudmessaging.messages.create","iam.serviceAccounts.create","iam.serviceAccountKeys.create"]}'
+          probe iam POST "https://cloudresourcemanager.googleapis.com/v1/projects/$PID:testIamPermissions" -d "$PERMS"
+          probe firebase-project GET "https://firebase.googleapis.com/v1beta1/projects/$PID"
+          probe android-apps GET "https://firebase.googleapis.com/v1beta1/projects/$PID/androidApps"
+          probe fcm-api GET "https://serviceusage.googleapis.com/v1/projects/$PID/services/fcm.googleapis.com"
+          probe firebase-api GET "https://serviceusage.googleapis.com/v1/projects/$PID/services/firebase.googleapis.com"
 
   # ============================================================================
   # task: ios   (was cloudmail-ios.yml)
@@ -2974,6 +3152,9 @@ jobs:
   #   - the D1 database id is read from the existing Worker's bindings;
   #   - APNs secrets (APNS_KEY_ID / APNS_TEAM_ID / APNS_PRIVATE_KEY) are already stored on the
   #     Worker and survive `wrangler deploy`, so they are not re-uploaded from this repository.
+  #   - FCM_SERVICE_ACCOUNT_JSON (optional repository secret): the Firebase service-account key for
+  #     Android delivery. When set, it is checked and stored on the Worker after the deploy; when
+  #     unset, nothing changes (FCM stays dormant, or keeps the value already on the Worker).
 
   push-gateway:
     if: "${{ inputs.task == 'push-gateway' }}"
@@ -2989,6 +3170,7 @@ jobs:
       TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+      FCM_SERVICE_ACCOUNT_JSON: ${{ secrets.FCM_SERVICE_ACCOUNT_JSON }}
 
     steps:
       - name: Validate credentials
@@ -3094,6 +3276,24 @@ jobs:
       - name: Deploy gateway (existing secrets are kept)
         working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
         run: pnpm wrangler deploy --config wrangler-ci.toml
+
+      - name: Store FCM service-account key on the Worker (Android push)
+        if: env.FCM_SERVICE_ACCOUNT_JSON != ''
+        working-directory: ${{ github.workspace }}/cloudmail-source/cfmail-push-gateway
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Check the shape without printing anything from the key.
+          printf '%s' "$FCM_SERVICE_ACCOUNT_JSON" | python3 -c '
+          import json, sys
+          try: d = json.load(sys.stdin)
+          except Exception: raise SystemExit("::error::FCM_SERVICE_ACCOUNT_JSON is not valid JSON")
+          missing = [k for k in ("project_id", "client_email", "private_key") if not d.get(k)]
+          if d.get("type") != "service_account" or missing or "BEGIN PRIVATE KEY" not in d.get("private_key", ""):
+              raise SystemExit("::error::FCM_SERVICE_ACCOUNT_JSON is not a service-account key")
+          print("FCM key: service account for the configured Firebase project")'
+          printf '%s' "$FCM_SERVICE_ACCOUNT_JSON" | pnpm wrangler secret put FCM_SERVICE_ACCOUNT_JSON --config wrangler-ci.toml
+          echo "✅ FCM_SERVICE_ACCOUNT_JSON stored on the gateway Worker; Android delivery enabled."
 
       - name: Remove rendered config
         if: always()
