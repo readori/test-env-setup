@@ -709,10 +709,18 @@ jobs:
             echo '::warning::No crash report was written for the app; it may have exited without crashing.'
           fi
 
-          echo '--- last messages of the app process (errors and faults)'
-          xcrun simctl spawn "$SIMULATOR_UDID" log show --last 2m --style compact \
-            --predicate "process == \"$APP_EXECUTABLE_NAME\" AND (messageType == error OR messageType == fault)" 2>/dev/null \
+          # Run 52012601285: the app exited without an .ips of its own name and its error line was redacted, so also
+          # list every new report and what the system said about the process (names and system messages only).
+          echo '--- diagnostic reports written since launch'
+          find "$HOME/Library/Logs/DiagnosticReports" -type f -newer "$PROBE_MARKER" 2>/dev/null | sed -e "s#$HOME#~#" | head -20 || true
+          echo '--- last messages of the app process'
+          xcrun simctl spawn "$SIMULATOR_UDID" log show --last 2m --style compact --info \
+            --predicate "process == \"$APP_EXECUTABLE_NAME\"" 2>/dev/null \
             | tail -60 || true
+          echo '--- what the system logged about the app (exit reason)'
+          xcrun simctl spawn "$SIMULATOR_UDID" log show --last 2m --style compact \
+            --predicate "(process == \"SpringBoard\" OR process == \"runningboardd\" OR process == \"ReportCrash\" OR process == \"osanalyticshelper\") AND eventMessage CONTAINS \"$EXPECTED_BUNDLE_ID\"" 2>/dev/null \
+            | grep -iE 'exit|terminat|crash|signal|assert|fail' | tail -40 || true
           exit 70
 
       - name: Detect Maestro flows
