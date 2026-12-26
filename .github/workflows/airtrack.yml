@@ -85,13 +85,14 @@ on:
           - production
           - preview
       shots:
-        description: "[ios] verify mode only: all = every picture; probe = the short list in apps/ios/tools/probe.sh of the source, with processor time."
+        description: "[ios] verify mode only: all = every picture; probe = the short list in apps/ios/tools/probe.sh of the source, with processor time; probe27 = the same list built with Xcode 27.3 on its simulator (xcode-27 runner)."
         required: false
         type: choice
         default: all
         options:
           - all
           - probe
+          - probe27
       mirror:
         description: "[deploy] collector / all: also send every collection to the preview (keep = as it is now)"
         required: false
@@ -376,9 +377,9 @@ jobs:
       # with exactly Xcode 27.3 on the xcode-27 runner (owner, 2026-12-26), so the shipped executables are linked against the iOS 27.3
       # SDK and say so: the signed-IPA step reads the SDK marker the linker wrote (LC_BUILD_VERSION) and the Info.plist build keys and
       # compares them with the selected Xcode. Nothing rewrites that marker.
-      XCODE_MAJOR_WANTED: "${{ inputs.mode == 'testflight' && '27' || '26' }}"
-      XCODE_EXACT_VERSION: "${{ inputs.mode == 'testflight' && '27.3' || '' }}"
-      EXPECTED_SDK_VERSION: "${{ inputs.mode == 'testflight' && '27.3' || '' }}"
+      XCODE_MAJOR_WANTED: "${{ (inputs.mode == 'testflight' || inputs.shots == 'probe27') && '27' || '26' }}"
+      XCODE_EXACT_VERSION: "${{ (inputs.mode == 'testflight' || inputs.shots == 'probe27') && '27.3' || '' }}"
+      EXPECTED_SDK_VERSION: "${{ (inputs.mode == 'testflight' || inputs.shots == 'probe27') && '27.3' || '' }}"
       XCODEGEN_VERSION: "2.46.0"
       XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
       MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
@@ -391,10 +392,10 @@ jobs:
       VERSION_INPUT: "${{ inputs.version }}"
       BUILD_NUMBER_INPUT: "${{ inputs.build_number }}"
       SERVER: "${{ inputs.server || 'production' }}"
-      SHOTS: "${{ inputs.shots || 'all' }}"
+      SHOTS: "${{ inputs.shots == 'probe27' && 'probe' || inputs.shots || 'all' }}"
       PREVIEW_DOMAIN: "air-preview.readori.com"
     name: AirTrack iOS
-    runs-on: "${{ inputs.mode == 'testflight' && 'xcode-27' || 'macos-26' }}"
+    runs-on: "${{ (inputs.mode == 'testflight' || inputs.shots == 'probe27') && 'xcode-27' || 'macos-26' }}"
     timeout-minutes: 60
 
     steps:
