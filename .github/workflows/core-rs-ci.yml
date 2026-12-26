@@ -52,11 +52,11 @@ on:
         default: 'main'
         type: string
       suite:
-        description: 'core, apple, fuzz, or all'
+        description: 'core, apple, fuzz, all, or release (the tests in the shipped profile)'
         required: true
         default: 'core'
         type: choice
-        options: [core, apple, fuzz, all]
+        options: [core, apple, fuzz, all, release]
       seconds:
         description: 'Fuzz seconds per target (fuzz / all only)'
         required: false
@@ -84,6 +84,9 @@ env:
   # https://github.com/yonaskolb/XcodeGen/releases (MIT). Bump both together.
   XCODEGEN_VERSION: 2.49.0
   XCODEGEN_SHA256: ae5598b33a19ad1e23e775d6648f97375c3529c970905f489358a21055b65e53
+  # MIT; bump both together.
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
 
 defaults:
   run:
@@ -126,7 +129,7 @@ jobs:
           SUITE="${SUITE:-core}"; SECONDS_PER_TARGET="${SECONDS_PER_TARGET:-60}"
           [[ -n "$REF" && "$REF" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#REF} -le 200 ]] || {
             echo '::error::REF must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only, no leading dash).'; exit 64; }
-          [[ "$SUITE" =~ ^(core|apple|fuzz|all)$ ]] || { echo '::error::SUITE must be core, apple, fuzz, or all.'; exit 64; }
+          [[ "$SUITE" =~ ^(core|apple|fuzz|all|release)$ ]] || { echo '::error::SUITE must be core, apple, fuzz, all, or release.'; exit 64; }
           [[ "$SECONDS_PER_TARGET" =~ ^[0-9]{1,4}$ && "$SECONDS_PER_TARGET" -ge 10 && "$SECONDS_PER_TARGET" -le 3600 ]] || {
             echo '::error::SECONDS must be an integer from 10 to 3600.'; exit 64; }
           [[ -n "${TARGET_REPO_PAT:-}" ]] || { echo '::error::Missing secret TARGET_REPO_PAT (read access to the source repository).'; exit 78; }
@@ -179,7 +182,7 @@ jobs:
 
   test:
     needs: request
-    if: needs.request.outputs.suite == 'core' || needs.request.outputs.suite == 'all'
+    if: contains(fromJSON('["core", "all", "release"]'), needs.request.outputs.suite)
     strategy:
       fail-fast: false
       matrix:
@@ -218,10 +221,18 @@ jobs:
       - name: cargo test
         env:
           CARGO_TERM_COLOR: never
+          SUITE: ${{ needs.request.outputs.suite }}
         run: |
           set -o pipefail
+          # `release`: the same tests in the shipped profile, weekly and
+          # before a build is handed out.
+          if [[ "$SUITE" == release ]]; then
+            t=(tools/test-release.sh --no-fail-fast)
+          else
+            t=(cargo test --workspace --all-features --locked --no-fail-fast)
+          fi
           # Result lines plus failing-test output only, bounded.
-          cargo test --workspace --all-features --locked --no-fail-fast 2>&1 \
+          "${t[@]}" 2>&1 \
             | grep -a -v -E '^\s+Running |^\s+Compiling |^\s+Doc-tests |^test .* \.\.\. ok$|^running [0-9]+ tests?$|^$' \
             | cut -c1-2000 | tail -n 1500
 
@@ -305,6 +316,49 @@ jobs:
           cargo clippy --locked --manifest-path tools/default-rules/check/Cargo.toml -- -D warnings
           python3 -I tools/default-rules/pipeline.py self-test
 
+  # Checks of the source repository as a whole. Needs its history.
+  repository:
+    needs: request
+    if: needs.request.outputs.suite == 'core' || needs.request.outputs.suite == 'all'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: source
+    steps:
+      - name: Mask names
+        working-directory: ${{ github.workspace }}
+        env:
+          MASK_WORDS: ${{ secrets.CORE_RS_MASK }}
+        run: for n in $MASK_WORDS; do echo "::add-mask::$n"; done
+      - name: Checkout source with its history
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: ${{ secrets.CORE_RS_SOURCE }}
+          ref: ${{ needs.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Licence headers and version
+        run: |
+          python3 -I core/tools/spdx-headers.py
+          python3 -I core/tools/version.py
+      - name: Install gitleaks
+        if: always()
+        run: |
+          tgz="$RUNNER_TEMP/gitleaks.tar.gz"
+          curl -fsSL --retry 3 -o "$tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $tgz" | sha256sum -c -
+          tar -xzf "$tgz" -C "$RUNNER_TEMP" gitleaks
+      - name: The secret scan finds what it is for
+        if: always()
+        run: python3 -I core/tools/check-secret-scan.py "$RUNNER_TEMP/gitleaks"
+      # Redacted and not verbose: this log is public, only the count shows.
+      - name: No secret in the history
+        if: always()
+        run: '"$RUNNER_TEMP/gitleaks" git --no-banner --redact --config .gitleaks.toml .'
+
   # --------------------------------------------------------------- apple ---
 
   apple-lint:
@@ -329,6 +383,15 @@ jobs:
       - name: String catalogs
         working-directory: source
         run: python3 -I apple/Scripts/check-strings.py
+      - name: Checks of the sources
+        if: always()
+        working-directory: source
+        run: |
+          fail=0
+          for c in guard logs privacy imports; do python3 -I "apple/Scripts/check-$c.py" || fail=1; done
+          apple/Scripts/check-release-entitlements.sh --source || fail=1
+          for c in paths symbols xcode; do python3 -I "apple/Scripts/check-$c.py" --self-test || fail=1; done
+          exit "$fail"
       - name: Swift parse check (no Apple SDK on Linux)
         working-directory: source
         run: |
@@ -358,6 +421,12 @@ jobs:
           path: source
           fetch-depth: 1
           persist-credentials: false
+      - name: Pinned Xcode
+        run: |
+          xcode="$(python3 -I apple/Scripts/check-xcode.py --print ci)"
+          export DEVELOPER_DIR="/Applications/Xcode_$xcode.app/Contents/Developer"
+          python3 -I apple/Scripts/check-xcode.py ci
+          echo "DEVELOPER_DIR=$DEVELOPER_DIR" >> "$GITHUB_ENV"
       - name: Toolchains
         run: |
           xcodebuild -version
@@ -416,10 +485,13 @@ jobs:
           list="$(xcodebuild -list -json -project "$proj")"
           pick() { python3 -I -c 'import json,sys; s=json.load(sys.stdin)["project"]["schemes"]; m=[x for x in s if x.endswith(sys.argv[1])]; print(m[0] if m else "")' "$1" <<<"$list"; }
           { echo "XC_PROJECT=$proj"; echo "XC_IOS=$(pick -iOS)"; echo "XC_MAC=$(pick -macOS)"; echo "XC_SHARED_TESTS=$(pick Shared-Tests)"; } >> "$GITHUB_ENV"
-      - name: Build iOS (device, unsigned)
+      # Archived like a release: only an archive is stripped and has its
+      # symbol files. The simulator build and the tests compile Debug.
+      - name: Archive iOS (Release, unsigned)
         run: |
-          xcodebuild build -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Debug \
+          xcodebuild archive -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Release \
             -destination 'generic/platform=iOS' -derivedDataPath apple/build/dd -quiet \
+            -archivePath apple/build/ios.xcarchive KL_ALLOW_MISSING_DATA=YES \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
       - name: Build iOS Simulator (unsigned)
         if: always() && env.XC_PROJECT != ''
@@ -427,12 +499,26 @@ jobs:
           xcodebuild build -project "$XC_PROJECT" -scheme "$XC_IOS" -configuration Debug \
             -destination 'generic/platform=iOS Simulator' -derivedDataPath apple/build/dd -quiet \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
-      - name: Build macOS (unsigned)
+      - name: Archive macOS (Release, unsigned)
         if: always() && env.XC_PROJECT != ''
         run: |
-          xcodebuild build -project "$XC_PROJECT" -scheme "$XC_MAC" -configuration Debug \
+          xcodebuild archive -project "$XC_PROJECT" -scheme "$XC_MAC" -configuration Release \
             -destination 'generic/platform=macOS' -derivedDataPath apple/build/dd -quiet \
+            -archivePath apple/build/macos.xcarchive KL_ALLOW_MISSING_DATA=YES \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+      - name: Checks of the finished apps
+        if: always() && env.XC_PROJECT != ''
+        run: |
+          set -u; shopt -s nullglob; fail=0
+          for p in ios macos; do
+            apps=(apple/build/$p.xcarchive/Products/Applications/*.app)
+            [[ ${#apps[@]} -eq 1 ]] || { echo "::error::$p: no archive with one app"; fail=1; continue; }
+            for c in "check-guard.py --binary" check-paths.py; do
+              python3 -I apple/Scripts/$c "${apps[0]}" || { echo "::error::$p: $c"; fail=1; }
+            done
+            python3 -I apple/Scripts/check-symbols.py "apple/build/$p.xcarchive" || { echo "::error::$p: check-symbols.py"; fail=1; }
+          done
+          exit "$fail"
       - name: Shared unit tests (macOS)
         if: always() && env.XC_PROJECT != '' && env.XC_SHARED_TESTS != ''
         run: |
@@ -451,8 +537,8 @@ jobs:
       - name: Extension binary sizes
         if: always()
         run: |
-          find apple/build/dd/Build/Products -path '*.appex/*' -type f -perm -111 -exec ls -l {} \; 2>/dev/null || true
-          find apple/build/dd/Build/Products -path '*.systemextension/Contents/MacOS/*' -type f -exec ls -l {} \; 2>/dev/null || true
+          find apple/build/dd/Build/Products apple/build/*.xcarchive -path '*.appex/*' -type f -perm -111 -exec ls -l {} \; 2>/dev/null || true
+          find apple/build/dd/Build/Products apple/build/*.xcarchive -path '*.systemextension/Contents/MacOS/*' -type f -exec ls -l {} \; 2>/dev/null || true
 
   # ---------------------------------------------------------------- fuzz ---
 
