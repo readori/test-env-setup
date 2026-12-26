@@ -372,7 +372,13 @@ jobs:
       PRIVATE_SOURCE_PATH: "source"
       EXPECTED_BUNDLE_ID: "com.readori.airtrack"
       WIDGET_BUNDLE_ID: "com.readori.airtrack.widgets"
-      XCODE_MAJOR_WANTED: "26"
+      # verify and profile stay on Xcode 26.x (runner macos-26, iOS 26 simulators for the pictures). testflight builds the package
+      # with exactly Xcode 27.3 on the xcode-27 runner (owner, 2026-12-26), so the shipped executables are linked against the iOS 27.3
+      # SDK and say so: the signed-IPA step reads the SDK marker the linker wrote (LC_BUILD_VERSION) and the Info.plist build keys and
+      # compares them with the selected Xcode. Nothing rewrites that marker.
+      XCODE_MAJOR_WANTED: "${{ inputs.mode == 'testflight' && '27' || '26' }}"
+      XCODE_EXACT_VERSION: "${{ inputs.mode == 'testflight' && '27.3' || '' }}"
+      EXPECTED_SDK_VERSION: "${{ inputs.mode == 'testflight' && '27.3' || '' }}"
       XCODEGEN_VERSION: "2.46.0"
       XCODEGEN_SHA256: "4d9e34b62172d645eed6457cac13fc222569974098ef4ee9c3368bedf0196806"
       MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
@@ -388,7 +394,7 @@ jobs:
       SHOTS: "${{ inputs.shots || 'all' }}"
       PREVIEW_DOMAIN: "air-preview.readori.com"
     name: AirTrack iOS
-    runs-on: macos-26
+    runs-on: "${{ inputs.mode == 'testflight' && 'xcode-27' || 'macos-26' }}"
     timeout-minutes: 60
 
     steps:
@@ -451,7 +457,7 @@ jobs:
           echo "IOS_DIR=$IOS" >> "$GITHUB_ENV"
           echo "Private source: ${C:0:8}"
 
-      - name: Select Xcode 26.x
+      - name: Select Xcode (26.x for verify and profile, 27.3 for testflight)
         shell: bash
         run: |
           set -euo pipefail
@@ -461,11 +467,19 @@ jobs:
             case "$app" in *[Bb]eta*) continue ;; esac
             v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
             [[ "${v%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            # testflight: only the one version the package is built with (a bundle may say 27.3.0).
+            if [[ -n "$XCODE_EXACT_VERSION" && "$v" != "$XCODE_EXACT_VERSION" && "$v" != "$XCODE_EXACT_VERSION.0" ]]; then continue; fi
             if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then BEST="$v"; XCODE_APP="$app"; fi
           done
-          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
+          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_EXACT_VERSION:-${XCODE_MAJOR_WANTED}.x} on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          IOS_SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK of this Xcode: $IOS_SDK_VERSION"
+          if [[ -n "$EXPECTED_SDK_VERSION" && "$IOS_SDK_VERSION" != "$EXPECTED_SDK_VERSION" && "$IOS_SDK_VERSION" != "$EXPECTED_SDK_VERSION.0" ]]; then
+            echo "::error::Xcode $BEST carries the iOS $IOS_SDK_VERSION SDK, not $EXPECTED_SDK_VERSION: the package would not say $EXPECTED_SDK_VERSION truthfully."
+            exit 69
+          fi
 
       - name: Install pinned XcodeGen and generate the project
         if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) != 'profile' }}"
@@ -982,6 +996,27 @@ jobs:
             if [[ "$SERVER" == preview ]]; then [[ "$GOT_KEY" == "$PREVIEW_KEY" ]]; else [[ -z "$GOT_KEY" ]]; fi || { echo '::error::The preview key is in the wrong kind of build.'; exit 65; }
           done
           echo "Service: $SERVER"
+          # SDK marker (owner, 2026-12-26): what the executables of the exported IPA say they were built with must be the SDK they were
+          # really built with. The linker writes it (LC_BUILD_VERSION "sdk"); Xcode writes DTSDKName / DTXcode into Info.plist. This
+          # only reads them and compares them with the selected Xcode: a mismatch stops the step, so nothing is validated or uploaded.
+          short_version() { printf '%s' "$1" | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/'; }
+          SDK_ACTUAL="$(short_version "$(xcrun --sdk iphoneos --show-sdk-version)")"
+          SDK_WANTED="${EXPECTED_SDK_VERSION:-$SDK_ACTUAL}"
+          sdk_failures=0
+          for bundle in "$APP" "$APP"/PlugIns/*.appex; do
+            [[ -d "$bundle" ]] || continue
+            exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
+            marker="$(short_version "$(xcrun vtool -show-build "$bundle/$exe_name" | awk '$1 == "sdk" { v = $2 } END { print v }')")"
+            dt_sdk="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$bundle/Info.plist" 2>/dev/null || true)"
+            dt_xcode="$(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$bundle/Info.plist" 2>/dev/null || true)"
+            echo "SDK marker of $(basename "$bundle"): executable sdk ${marker:-<none>} · DTSDKName ${dt_sdk:-<none>} · DTXcode ${dt_xcode:-<none>} (selected Xcode: iOS SDK $SDK_ACTUAL)"
+            if [[ "$marker" != "$SDK_ACTUAL" || "$marker" != "$SDK_WANTED" || "$(short_version "${dt_sdk#iphoneos}")" != "$SDK_ACTUAL" ]]; then
+              echo "::error title=SDK marker::$(basename "$bundle") says sdk '${marker:-<none>}' / '${dt_sdk:-<none>}'; built with the iOS $SDK_ACTUAL SDK, expected $SDK_WANTED."
+              sdk_failures=$((sdk_failures + 1))
+            fi
+          done
+          [[ "$sdk_failures" -eq 0 ]] || exit 65
+          echo "IPA_SDK_MARKER=$SDK_ACTUAL" >> "$GITHUB_ENV"
           rm -rf "$V"
           echo "SIGNED_IPA=$IPA" >> "$GITHUB_ENV"
           echo "Signed IPA: $(du -h "$IPA" | cut -f1)"
@@ -1017,6 +1052,7 @@ jobs:
             echo "## AirTrack iOS · $MODE"
             [[ -n "${SOURCE_SHORT_SHA:-}" ]] && echo "- Source: \`${SOURCE_SHORT_SHA}\`"
             [[ "$MODE" == 'testflight' ]] && echo "- TestFlight: $VERSION_INPUT (${BUILD_NUMBER:-?}) uploaded"
+            [[ -n "${IPA_SDK_MARKER:-}" ]] && echo "- SDK marker of the signed executables: iOS ${IPA_SDK_MARKER} (as written by the linker, checked against the selected Xcode)"
             echo "- Xcode: \`$(xcodebuild -version | head -1)\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
