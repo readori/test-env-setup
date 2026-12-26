@@ -720,7 +720,10 @@ jobs:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.version == '' || inputs.build_number == '') }}"
     permissions: { contents: read }
     name: Build Radio iOS
-    runs-on: macos-26
+    # Packages (and the launch check) are built with exactly Xcode 27.3 on the xcode-27 image (owner,
+    # 2026-12-26). The longer simulator runs (drag, ipad, screenshots...) make no package and stay on
+    # Xcode 26.x: booted simulators overload the public xcode-27 runners (runner-images issue 15553).
+    runs-on: ${{ ((inputs.smoke || 'none') == 'none' || inputs.smoke == 'launch') && 'xcode-27' || 'macos-26' }}
     timeout-minutes: 90
 
     env:
@@ -731,8 +734,8 @@ jobs:
       EXPECTED_WIDGETS_BUNDLE_ID: "com.readori.radio.widgets"
       EXPECTED_APP_GROUP: "group.com.readori.radio"
       WIDGETS_TARGET: "HourwaveWidgets"
-      XCODE_MAJOR_WANTED: "26"
-      XCODE_MIN_VERSION: "26.4"
+      # '27.3' = exactly that version, '26' = the newest 26.x. Keep the condition the same as in runs-on.
+      XCODE_WANTED: ${{ ((inputs.smoke || 'none') == 'none' || inputs.smoke == 'launch') && '27.3' || '26' }}
       MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
       MATCH_GIT_BRANCH: "main"
       FASTLANE_VERSION: "2.238.0"
@@ -1031,47 +1034,55 @@ jobs:
           echo "Bundle ID: $CONFIGURED_BUNDLE_ID"
 
       # ---------------------------------------------------------------------
-      # 2. Toolchain: Node from .nvmrc (24, same as radio-ci.yml) + Xcode 26.4+
+      # 2. Toolchain: Node from .nvmrc (24, same as radio-ci.yml) + Xcode
       # ---------------------------------------------------------------------
       - name: Set up Node.js (.nvmrc)
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version-file: ${{ env.PRIVATE_SOURCE_PATH }}/.nvmrc
 
-      - name: Select Xcode 26.4+
+      - name: Select Xcode (27.3; 26.x for long simulator runs)
         shell: bash
         run: |
           set -euo pipefail
 
-          # Pick the newest non-beta Xcode of the wanted major by its real
-          # CFBundleShortVersionString (file names do not sort reliably).
-          XCODE_APP=''
-          BEST_VERSION=''
+          # Matched by the real version, not the file name: the image calls 27.3 "Release_Candidate",
+          # but its build 27C47 is the one Apple released. Betas (build ends in a lowercase letter)
+          # are refused.
+          XCODE_APP='' BEST='' INSTALLED=''
           for app in /Applications/Xcode*.app; do
             [[ -d "$app/Contents/Developer" ]] || continue
+            v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
+            build="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null || true)"
+            INSTALLED+="  $app (${v:-?}, build ${build:-?})"$'\n'
             case "$app" in *[Bb]eta*) continue ;; esac
-            version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
-            [[ "${version%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
-            if [[ -z "$BEST_VERSION" ]] || [[ "$(printf '%s\n%s\n' "$BEST_VERSION" "$version" | sort -V | tail -1)" == "$version" ]]; then
-              BEST_VERSION="$version"
-              XCODE_APP="$app"
+            [[ -n "$build" && ! "$build" =~ [a-z]$ ]] || continue
+            case "$XCODE_WANTED" in
+              *.*) [[ "$v" == "$XCODE_WANTED" || "$v" == "$XCODE_WANTED.0" ]] || continue ;;
+              *)   [[ "${v%%.*}" == "$XCODE_WANTED" ]] || continue ;;
+            esac
+            if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then
+              BEST="$v" XCODE_APP="$app"
             fi
           done
 
           if [[ -z "$XCODE_APP" ]]; then
-            echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x installation was found on this runner."
-            ls -1 /Applications | grep '^Xcode' || true
-            exit 69
-          fi
-          if [[ "$(printf '%s\n%s\n' "$XCODE_MIN_VERSION" "$BEST_VERSION" | sort -V | head -1)" != "$XCODE_MIN_VERSION" ]]; then
-            echo "::error::Radio iOS requires Xcode $XCODE_MIN_VERSION or later on the 26.x track; newest found: $BEST_VERSION"
+            echo "::error::No Xcode $XCODE_WANTED on this runner."
+            printf 'Installed:\n%s' "$INSTALLED"
             exit 69
           fi
 
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          echo "Selected Xcode: $XCODE_APP ($BEST_VERSION)"
+          echo "Selected Xcode: $XCODE_APP"
           xcodebuild -version
-          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/')"
+          echo "iPhoneOS SDK: $IOS_SDK"
+          if [[ "$XCODE_WANTED" == *.* && "$IOS_SDK" != "$XCODE_WANTED" ]]; then
+            echo "::error::Xcode $BEST ships the iOS $IOS_SDK SDK, not $XCODE_WANTED."
+            exit 69
+          fi
+          echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
+          xcrun simctl runtime list 2>/dev/null | grep -E '^iOS' || true
           echo "Runner architecture: $(uname -m)"
 
       # ---------------------------------------------------------------------
@@ -2781,6 +2792,31 @@ jobs:
             (( ent_fail == 0 )) || exit 65
             echo "Widgets extension embedded and signed: $(basename "$SIGNED_APPEX")"
           fi
+
+          # SDK marker: what the linker wrote into the signed executables (LC_BUILD_VERSION sdk), read
+          # from the exported IPA; only checked, never rewritten. A wrong marker stops here, before
+          # validation and upload. Prebuilt frameworks keep the SDK they were really built with:
+          # listed, not enforced.
+          sdk_of() { xcrun vtool -show-build "$1" 2>/dev/null | awk '$1 == "sdk" {print $2}' | sort -u | paste -sd, -; }
+          sdk_fail=0
+          SDK_BUNDLES=("$SIGNED_APP")
+          [[ -z "${SIGNED_APPEX:-}" ]] || SDK_BUNDLES+=("$SIGNED_APPEX")
+          for bundle in "${SDK_BUNDLES[@]}"; do
+            label="$(basename "$bundle")"
+            sdk="$(sdk_of "$bundle/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")")"
+            sdk_name="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$bundle/Info.plist" 2>/dev/null || true)"
+            echo "SDK marker of $label: executable ${sdk:-none}, Info.plist ${sdk_name:-none} (Xcode's iOS SDK: $IOS_SDK)"
+            if [[ "${sdk%.0}" != "${IOS_SDK%.0}" || "$sdk_name" != "iphoneos$IOS_SDK" ]]; then
+              echo "::error::$label does not say it was built with the iOS $IOS_SDK SDK."
+              sdk_fail=1
+            fi
+          done
+          for fw in "$SIGNED_APP"/Frameworks/*.framework; do
+            [[ -d "$fw" ]] || continue
+            name="$(basename "$fw" .framework)"
+            echo "  $name.framework: SDK $(sdk_of "$fw/$name")"
+          done
+          (( sdk_fail == 0 )) || exit 65
 
           MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$SIGNED_APP/Info.plist" 2>/dev/null || true)"
           NON_EXEMPT="$(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$SIGNED_APP/Info.plist" 2>/dev/null || true)"
