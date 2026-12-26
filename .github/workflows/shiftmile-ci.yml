@@ -232,8 +232,9 @@ jobs:
       - name: Select Xcode 27 (release builds only, never beta)
         shell: bash
         env:
-          # Optional repository variable to pin an exact release, e.g. 27.1 or 27.0.1.
-          SHIFTMILE_XCODE_VERSION: ${{ vars.SHIFTMILE_XCODE_VERSION }}
+          # ShiftMile is built with exactly this Xcode. The repository variable
+          # SHIFTMILE_XCODE_VERSION overrides it, e.g. 27.4 once that is released.
+          SHIFTMILE_XCODE_VERSION: ${{ vars.SHIFTMILE_XCODE_VERSION || '27.3' }}
         run: |
           set -euo pipefail
 
@@ -243,6 +244,9 @@ jobs:
           # letter (e.g. 27C5032e); released and RC builds don't, so RCs are skipped by name below.
           # No Xcode 26 fallback: ShiftMile ships with the iOS 27 SDK.
           PIN="${SHIFTMILE_XCODE_VERSION:-}"
+          echo "Required Xcode version: ${PIN:-newest released 27.x}"
+          echo 'Installed Xcode applications:'
+          ls -1 /Applications | grep '^Xcode' || true
           XCODE_APP=""
           BEST_VERSION=""
           for app in /Applications/Xcode_27*.app /Applications/Xcode.app; do
@@ -259,8 +263,8 @@ jobs:
               continue
             fi
             # A Release Candidate has no letter at the end of its build number, so it passes the
-            # beta check above. Run #22 picked Xcode 27.3 RC this way and xcodebuild then found
-            # no usable simulator on the runner. Use an RC only when it is pinned on purpose.
+            # beta check above. An RC is used only when its version is the required one: the
+            # final RC and the released Xcode are the same build (27.3 is 27C47 in both).
             # /Applications/Xcode.app can be a symlink, so look at the real path.
             real_app="$(cd "$app" && pwd -P)"
             if [[ "$real_app" == *Release_Candidate* || "$real_app" == *_RC* ]] && [[ "$version" != "$PIN" ]]; then
@@ -275,7 +279,7 @@ jobs:
             fi
           done
           if [[ -z "$XCODE_APP" ]]; then
-            echo '::error::No release (non-beta) Xcode 27 is installed on this runner. Use the xcode-27 runner image, or fix SHIFTMILE_XCODE_VERSION.'
+            echo "::error::Xcode ${PIN:-27.x} (non-beta) is not installed on this runner. Use the xcode-27 runner image, or set the repository variable SHIFTMILE_XCODE_VERSION to an installed version."
             ls -1 /Applications | grep '^Xcode' || true
             exit 69
           fi
@@ -1118,6 +1122,47 @@ jobs:
 
           bash "$PROJECT_ROOT/Scripts/verify_ipa_localizations.sh" "$SIGNED_IPA"
 
+          # The SDK markers in the signed app are the ones the selected Xcode wrote: nothing in
+          # this workflow edits them. Print them and stop if they are not that toolchain's.
+          TOOL_XCODE_VERSION="$(xcodebuild -version | awk 'NR == 1 {print $2}')"
+          TOOL_XCODE_BUILD="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+          TOOL_SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          TOOL_SDK_BUILD="$(xcrun --sdk iphoneos --show-sdk-build-version)"
+          plist_value() { /usr/libexec/PlistBuddy -c "Print :$1" "$SIGNED_APP/Info.plist" 2>/dev/null || true; }
+          trim_zero() { local v="$1"; while [[ "$v" == *.0 ]]; do v="${v%.0}"; done; printf '%s' "$v"; }
+          APP_EXECUTABLE="$(plist_value CFBundleExecutable)"
+          APP_DTXCODE="$(plist_value DTXcode)"
+          APP_DTXCODE_BUILD="$(plist_value DTXcodeBuild)"
+          APP_DTSDK_NAME="$(plist_value DTSDKName)"
+          APP_DTSDK_BUILD="$(plist_value DTSDKBuild)"
+          APP_DTPLATFORM_VERSION="$(plist_value DTPlatformVersion)"
+          BINARY_SDK="$( { xcrun vtool -show-build "$SIGNED_APP/$APP_EXECUTABLE" 2>/dev/null || true; } | awk '$1 == "sdk" {print $2; exit}')"
+          BINARY_MINOS="$( { xcrun vtool -show-build "$SIGNED_APP/$APP_EXECUTABLE" 2>/dev/null || true; } | awk '$1 == "minos" {print $2; exit}')"
+
+          echo "Toolchain: Xcode $TOOL_XCODE_VERSION ($TOOL_XCODE_BUILD), iPhoneOS SDK $TOOL_SDK_VERSION ($TOOL_SDK_BUILD)"
+          echo "Info.plist: DTXcode=$APP_DTXCODE DTXcodeBuild=$APP_DTXCODE_BUILD DTSDKName=$APP_DTSDK_NAME DTSDKBuild=$APP_DTSDK_BUILD DTPlatformVersion=$APP_DTPLATFORM_VERSION"
+          echo "Executable $APP_EXECUTABLE: LC_BUILD_VERSION sdk=$BINARY_SDK minos=$BINARY_MINOS"
+
+          [[ "$APP_DTXCODE_BUILD" == "$TOOL_XCODE_BUILD" ]] || {
+            echo "::error::DTXcodeBuild in the signed app is $APP_DTXCODE_BUILD, but the selected Xcode is build $TOOL_XCODE_BUILD."
+            exit 65
+          }
+          [[ "$APP_DTSDK_BUILD" == "$TOOL_SDK_BUILD" ]] || {
+            echo "::error::DTSDKBuild in the signed app is $APP_DTSDK_BUILD, but the selected iPhoneOS SDK is build $TOOL_SDK_BUILD."
+            exit 65
+          }
+          [[ -n "$BINARY_SDK" ]] || {
+            echo '::error::Could not read LC_BUILD_VERSION from the signed executable.'
+            exit 65
+          }
+          [[ "$(trim_zero "$BINARY_SDK")" == "$(trim_zero "$TOOL_SDK_VERSION")" ]] || {
+            echo "::error::The executable says SDK $BINARY_SDK, but the selected iPhoneOS SDK is $TOOL_SDK_VERSION."
+            exit 65
+          }
+          echo "BUILT_WITH_XCODE=$TOOL_XCODE_VERSION ($TOOL_XCODE_BUILD)" >> "$GITHUB_ENV"
+          echo "BUILT_WITH_SDK=iPhoneOS $TOOL_SDK_VERSION ($TOOL_SDK_BUILD)" >> "$GITHUB_ENV"
+          echo "BINARY_SDK_MARKER=$BINARY_SDK" >> "$GITHUB_ENV"
+
           shasum -a 256 "$SIGNED_IPA" > "$EXPORT_DIR/ShiftMile-AppStore.sha256"
 
           echo "ARCHIVE_PATH=$ARCHIVE_PATH" >> "$GITHUB_ENV"
@@ -1193,6 +1238,10 @@ jobs:
             echo "- Private source: \`${PRIVATE_SOURCE_REPOSITORY}@${SOURCE_REF}\`"
             echo "- Source commit: \`${SOURCE_SHORT_SHA}\`"
             echo "- Xcode: \`$(xcodebuild -version | awk 'NR == 1')\`"
+            if [[ -n "${BINARY_SDK_MARKER:-}" ]]; then
+              echo "- Signed app built with: \`Xcode ${BUILT_WITH_XCODE}\`, \`${BUILT_WITH_SDK}\`"
+              echo "- SDK marker in the executable (LC_BUILD_VERSION): \`${BINARY_SDK_MARKER}\`"
+            fi
             echo "- Tests: \`passed\`"
 
             if [[ "$DISTRIBUTION" == 'sideload' || "$DISTRIBUTION" == 'both' ]]; then
