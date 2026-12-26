@@ -1869,7 +1869,9 @@ jobs:
           else
             fail 'The GPU globe never mounted and drew (no gpu mounted / first picture line).'
           fi
-          if (( ${drag_plays:-0} > 0 )); then
+          if [[ "$SMOKE" != 'drag' ]]; then
+            echo "globe gate: no drag in this mode"
+          elif (( ${drag_plays:-0} > 0 )); then
             echo "globe gate: drag settled and played ${drag_plays} time(s) in the drag rounds"
           elif grep -E '.globe. play .*how=auto' <<<"$DIAG" > /dev/null; then
             echo "globe gate: drag settled and played $(grep -cE '.globe. play .*how=auto' <<<"$DIAG") time(s)"
