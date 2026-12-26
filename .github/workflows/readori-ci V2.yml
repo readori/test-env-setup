@@ -88,6 +88,15 @@ on:
         default: "en-US"
         type: string
 
+      sdk_marker:
+        description: "LC_BUILD_VERSION sdk of the app executable: actual = stamp the real SDK version (iPhone Duo full-screen, current system behaviors) | keep = leave the linker's value (sdk == minos 16.0, legacy compatibility)"
+        required: false
+        default: "actual"
+        type: choice
+        options:
+          - "actual"
+          - "keep"
+
 permissions:
   contents: read
 
@@ -109,6 +118,7 @@ jobs:
       SCREENSHOT_SKIN: ${{ github.event.inputs.screenshot_skin }}
       SCREENSHOT_APPEARANCE: ${{ github.event.inputs.screenshot_appearance }}
       SCREENSHOT_LOCALES: ${{ github.event.inputs.screenshot_locales }}
+      SDK_MARKER: ${{ github.event.inputs.sdk_marker }}
       READORI_SOCIAL_WORKER_ENDPOINT: ${{ secrets.READORI_SOCIAL_WORKER_ENDPOINT }}
 
     steps:
@@ -1468,6 +1478,37 @@ jobs:
         SDK_NAME="iphoneos${SDK_VER}"
         OS_BUILD=$(sw_vers -buildVersion)
 
+        # R250: swiftc links the SwiftPM executable with LC_BUILD_VERSION sdk == minos (16.0)
+        # even when building against the iOS 27 SDK. iOS then treats the app as built with an
+        # old SDK and runs it in a legacy-device compatibility window (375x667 on the iPhone Duo
+        # inner display). Stamp the real SDK version here, before any signing.
+        # sdk_marker=keep leaves the linker's value untouched.
+        if [[ "${SDK_MARKER:-actual}" != "keep" ]]; then
+          MARKER_BIN="$APP_PATH/$SCHEME"
+          MARKER_INFO="$(xcrun vtool -show-build "$MARKER_BIN")"
+          MARKER_MINOS="$(awk '$1 == "minos" { print $2 }' <<<"$MARKER_INFO" | head -1)"
+          MARKER_OLD_SDK="$(awk '$1 == "sdk" { print $2 }' <<<"$MARKER_INFO" | head -1)"
+          if [[ -z "$MARKER_MINOS" ]]; then
+            echo "::error::[sdk-marker] cannot read LC_BUILD_VERSION from $MARKER_BIN"
+            exit 1
+          fi
+          if [[ "$MARKER_OLD_SDK" != "$SDK_VER" ]]; then
+            xcrun vtool -set-build-version ios "$MARKER_MINOS" "$SDK_VER" -replace \
+              -output "$MARKER_BIN.sdkmarker" "$MARKER_BIN"
+            mv -f "$MARKER_BIN.sdkmarker" "$MARKER_BIN"
+            chmod +x "$MARKER_BIN"
+          fi
+          MARKER_INFO="$(xcrun vtool -show-build "$MARKER_BIN")"
+          MARKER_NEW_SDK="$(awk '$1 == "sdk" { print $2 }' <<<"$MARKER_INFO" | head -1)"
+          echo "[sdk-marker] minos=$MARKER_MINOS sdk $MARKER_OLD_SDK -> $MARKER_NEW_SDK (iphoneos SDK $SDK_VER)"
+          if [[ "$MARKER_NEW_SDK" != "$SDK_VER" ]]; then
+            echo "::error::[sdk-marker] expected sdk $SDK_VER, got $MARKER_NEW_SDK"
+            exit 1
+          fi
+        else
+          echo "[sdk-marker] kept as linked (sdk_marker=keep)"
+        fi
+
         echo "Injecting DT* fields:"
         echo "  Xcode=$XCODE_VER  XcodeBuild=$XCODE_BUILD"
         echo "  SDK=$SDK_NAME  SDKBuild=$SDK_BUILD"
@@ -2136,6 +2177,30 @@ jobs:
         mkdir -p "$APP_PATH"
         cp "$APP_BINARY" "$APP_PATH/$SCHEME"
         chmod +x "$APP_PATH/$SCHEME"
+        # R250: same LC_BUILD_VERSION fix as the device build (see "Build signed IPA"), so the
+        # screenshots show what the shipped app looks like. Done before Info.plist is copied:
+        # the executable is still a standalone Mach-O, so the ad-hoc re-sign (arm64 needs a
+        # valid signature to launch) does not try to seal a bundle. Non-fatal here.
+        if [[ "${SDK_MARKER:-actual}" != "keep" ]]; then
+          SIM_MARKER_BIN="$APP_PATH/$SCHEME"
+          SIM_MARKER_SDK="$(xcrun --sdk iphonesimulator --show-sdk-version 2>/dev/null || true)"
+          SIM_MARKER_INFO="$(xcrun vtool -show-build "$SIM_MARKER_BIN" 2>/dev/null || true)"
+          SIM_MARKER_MINOS="$(awk '$1 == "minos" { print $2 }' <<<"$SIM_MARKER_INFO" | head -1)"
+          SIM_MARKER_OLD_SDK="$(awk '$1 == "sdk" { print $2 }' <<<"$SIM_MARKER_INFO" | head -1)"
+          if [[ -n "$SIM_MARKER_OLD_SDK" && "$SIM_MARKER_OLD_SDK" == "$SIM_MARKER_SDK" ]]; then
+            echo "[sdk-marker] simulator sdk already $SIM_MARKER_SDK"
+          elif [[ -n "$SIM_MARKER_MINOS" && -n "$SIM_MARKER_SDK" ]] \
+            && xcrun vtool -set-build-version iossim "$SIM_MARKER_MINOS" "$SIM_MARKER_SDK" -replace \
+                 -output "$SIM_MARKER_BIN.sdkmarker" "$SIM_MARKER_BIN" \
+            && codesign --force --sign - "$SIM_MARKER_BIN.sdkmarker"; then
+            mv -f "$SIM_MARKER_BIN.sdkmarker" "$SIM_MARKER_BIN"
+            chmod +x "$SIM_MARKER_BIN"
+            echo "[sdk-marker] simulator minos=$SIM_MARKER_MINOS sdk $SIM_MARKER_OLD_SDK -> $SIM_MARKER_SDK"
+          else
+            rm -f "$SIM_MARKER_BIN.sdkmarker"
+            echo "::warning::[sdk-marker] simulator executable left as linked (sdk=${SIM_MARKER_OLD_SDK:-unknown}, SDK=${SIM_MARKER_SDK:-unknown})"
+          fi
+        fi
         cp "$INFOPLIST_ABS" "$APP_PATH/Info.plist"
 
         /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable $SCHEME" "$APP_PATH/Info.plist" || true
