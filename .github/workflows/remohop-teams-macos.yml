@@ -5,7 +5,7 @@
 #
 #   app : check out the source at REF with its submodule upstream/ (the public RemoHop repository,
 #         which must be at a RemoHop release tag) -> scripts/build-macos-app.sh (cmd/remohop-teams-app
-#         for arm64 and amd64, CGO_ENABLED=0, stamped teams-VERSION, in a universal bundle laid out by
+#         for arm64 and amd64, linked by Xcode 27.3 (see below), stamped teams-VERSION, in a universal bundle laid out by
 #         upstream's packaging/quick/gen, executable RemoHop-Teams, identifier com.remohop.teams,
 #         NOTICE and THIRD_PARTY_LICENSES.txt in Contents/Resources) -> takeover check: the public
 #         RemoHop.app of that upstream release (downloaded from its public release) runs with start
@@ -17,6 +17,11 @@
 #         validate, a quarantined copy unpacked from the zip passes spctl --assess --type execute
 #         (Notarized Developer ID) and its program says `remohop teams-VERSION`, the app's own smoke
 #         test (`app --smoke`) opens its native window, and LaunchServices starts the bundle (open -n).
+#
+# Xcode: the program is linked by Xcode 27.3 (owner, 2026-12-26), through upstream's
+# scripts/build-darwin.sh, which stops unless the SDK marker its linker wrote is that Xcode's SDK. The
+# marker is read again here in the finished program; nothing rewrites it. Refs from before that script
+# are built by Go's own linker (marker 12.0), as they were.
 #
 # Delivery. This repository is public, and anyone signed in to GitHub can download its workflow
 # artifacts, while RemoHop Teams is a commercial product. So nothing is ever uploaded as an
@@ -91,7 +96,7 @@ env:
 jobs:
   app:
     name: Build, sign and notarize RemoHop Teams.app
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 75
     defaults:
       run:
@@ -235,6 +240,13 @@ jobs:
           [[ "$GOT" == "remohop teams-$VERSION" ]] || { echo "::error::RemoHop Teams.app reports '$GOT', expected 'remohop teams-$VERSION'."; exit 65; }
           LIBS="$(otool -L "$BIN" | awk '$0 !~ /:$/ && $1 !~ /^\/(usr\/lib|System)\// {print $1}' | sort -u | tr '\n' ' ')"
           [[ -z "$LIBS" ]] || { echo "::error::RemoHop Teams.app links non-system libraries: $LIBS"; exit 65; }
+          MARK="$(xcrun vtool -show-build "$BIN" | awk '$1 == "minos" || $1 == "sdk" {print $1, $2}' | sort -u | tr '\n' ' ')"
+          if [[ -f upstream/packaging/macos-sdk ]]; then
+            WANT_SDK="$(tr -d '[:space:]' < upstream/packaging/macos-sdk)"
+            [[ "$MARK" == "minos 12.0 sdk $WANT_SDK " ]] || { echo "::error::the program says '$MARK', not minos 12.0 and sdk $WANT_SDK."; exit 65; }
+          fi
+          echo "SDK marker: $MARK"
+          echo "- SDK marker of the program: \`$MARK\`" >> "$GITHUB_STEP_SUMMARY"
           echo "APP=$APP" >> "$GITHUB_ENV"
           echo "built RemoHop Teams.app $BID $BVER ($ARCHS), $(du -sh "$APP" | cut -f1), $GOT"
           echo "- Build (universal, system libraries only, licenses inside, \`version\` = \`remohop teams-$VERSION\`): PASS" >> "$GITHUB_STEP_SUMMARY"
