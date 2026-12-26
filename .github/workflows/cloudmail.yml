@@ -78,7 +78,7 @@ on:
         type: string
         default: 1.0.0
       release_notes:
-        description: "[ios] Optional notes for TestFlight or GitHub Sideload prerelease"
+        description: "ios: Optional notes for TestFlight or GitHub Sideload prerelease | android production-draft: Play release notes as 'English text || 中文' (blank = generic bug-fix notes)"
         required: false
         type: string
         default: ""
@@ -149,8 +149,9 @@ jobs:
   #                files under mail-android/play/ at source_ref, in one committed edit. Nothing is
   #                submitted for review and no release changes.
   #   production-draft : no build. Puts the version code from version + build_number (already
-  #                uploaded, e.g. by internal) on the production track as a DRAFT release with first
-  #                release notes. Sending it for review stays a separate, deliberate step.
+  #                uploaded, e.g. by internal) on the production track as a DRAFT release, with the
+  #                release_notes input ('English || 中文'; blank = generic bug-fix notes). Sending it
+  #                for review stays a separate, deliberate step.
   #   internal-release : no build. Publishes the internal-track draft whose version code is
   #                computed from version + build_number (status draft -> completed), so internal
   #                testers get it. Fails without changing anything if that draft is not on the track.
@@ -422,6 +423,7 @@ jobs:
           MODE: ${{ (inputs.mode == 'default' && 'verify' || inputs.mode) }}
           VERSION: ${{ inputs.version }}
           BUILD: ${{ (inputs.build_number || '1') }}
+          NOTES: ${{ inputs.release_notes }}
         run: |
           set -euo pipefail
           if [[ "$MODE" == internal-release || "$MODE" == production-draft ]]; then
@@ -464,9 +466,13 @@ jobs:
           abort() { call DELETE "$API/edits/$EDIT" > /dev/null || true; echo "::error::$1"; exit 1; }
           if [[ "$MODE" == production-draft ]]; then
             BODY="$(python3 -c 'import json,sys
-          vc,name=sys.argv[1],sys.argv[2]
-          notes=[{"language":"en-US","text":"First release of CF Mail for Android."},{"language":"zh-CN","text":"CF Mail Android 首个版本。"}]
-          print(json.dumps({"track":"production","releases":[{"name":name,"versionCodes":[vc],"status":"draft","releaseNotes":notes}]}))' "$VC" "$VERSION ($BUILD)")"
+          vc,name,raw=sys.argv[1],sys.argv[2],sys.argv[3].strip()
+          en,_,zh=raw.partition("||")
+          en,zh=en.strip(),(zh.strip() or en.strip())
+          if not en: en,zh="Bug fixes and improvements.","问题修复和体验改进。"
+          if len(en)>500 or len(zh)>500: sys.exit("release notes over 500 characters")
+          notes=[{"language":"en-US","text":en},{"language":"zh-CN","text":zh}]
+          print(json.dumps({"track":"production","releases":[{"name":name,"versionCodes":[vc],"status":"draft","releaseNotes":notes}]}))' "$VC" "$VERSION ($BUILD)" "$NOTES")" || abort 'Release notes are invalid (see the line above).'
             call PUT "$API/edits/$EDIT/tracks/production" -H 'Content-Type: application/json' -d "$BODY" > /dev/null || abort "Production track update failed (is version code $VC uploaded?)."
             call POST "$API/edits/$EDIT:commit" > /dev/null || abort 'Edit commit failed; production is unchanged.'
             echo "Production draft created with version code $VC. Not sent for review."
