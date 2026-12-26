@@ -154,8 +154,14 @@ env:
   EXPECTED_APP_GROUP: group.com.readori.english
   EXPECTED_ICLOUD_CONTAINER: iCloud.com.readori.english
   EXPECTED_MIN_IOS: '17.0'
-  XCODE_MAJOR_WANTED: '26'
-  XCODE_MIN_VERSION: '26.4'
+  # Xcode: the test modes stay on the 26.x track (26.4 or later, runner macos-26, iOS 26 simulators: the UI tests and the accessibility
+  # audits are tuned to it). archive / testflight build the package with exactly Xcode 27.3 on the xcode-27 runner (owner, 2026-12-26),
+  # so the shipped executables are linked against the iOS 27.3 SDK and say so: the signed-IPA step checks the SDK marker the linker
+  # wrote (LC_BUILD_VERSION) and the Info.plist build keys against the selected Xcode. Nothing rewrites that marker.
+  XCODE_MAJOR_WANTED: ${{ (inputs.mode == 'archive' || inputs.mode == 'testflight') && '27' || '26' }}
+  XCODE_MIN_VERSION: ${{ (inputs.mode == 'archive' || inputs.mode == 'testflight') && '27.3' || '26.4' }}
+  XCODE_EXACT_VERSION: ${{ (inputs.mode == 'archive' || inputs.mode == 'testflight') && '27.3' || '' }}
+  EXPECTED_SDK_VERSION: ${{ (inputs.mode == 'archive' || inputs.mode == 'testflight') && '27.3' || '' }}
   LEXCORE_PATH: Packages/LexCore
   GENERATED_RESOURCES_DIR: App/Resources/Generated
   # XcodeGen: pinned release zip + SHA-256. The digest is GitHub's own asset digest for
@@ -181,7 +187,7 @@ jobs:
   ios:
     name: Build English iOS${{ matrix.shard != 'all' && format(' ({0})', matrix.shard) || '' }}
     if: ${{ inputs.mode != 'audiobook-check' }}
-    runs-on: macos-26
+    runs-on: ${{ (inputs.mode == 'archive' || inputs.mode == 'testflight') && 'xcode-27' || 'macos-26' }}
     # verify and verify-full split the iPhone UI tests over two runners: AccessibilityAuditTests (about 110 tests) on one, every other
     # class on the other. Run serially on one runner they reached 196 min (41371020915) and then the 220 min step limit (41391169790);
     # two workers on one 3-core runner only made each test slower (41417995398). The audits shard skips LexCore, unit, iPad and release
@@ -1125,14 +1131,14 @@ jobs:
           echo 'Layout check: PASS'
 
       # ---------------------------------------------------------------------
-      # 2. Toolchain: Node 24 (node:sqlite) + Xcode 26.4+ (+ early simulator boot)
+      # 2. Toolchain: Node 24 (node:sqlite) + Xcode (26.4+ for the test modes, exactly 27.3 for archive / testflight) (+ early simulator boot)
       # ---------------------------------------------------------------------
       - name: Set up Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
 
-      - name: Select Xcode 26.4+
+      - name: Select Xcode (26.4+ for tests, 27.3 for archive and testflight)
         shell: bash
         run: |
           set -euo pipefail
@@ -1144,6 +1150,10 @@ jobs:
             case "$app" in *[Bb]eta*) continue ;; esac
             version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
             [[ "${version%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            # archive / testflight: only the one version the package is built with (27.3; a bundle may say 27.3.0).
+            if [[ -n "$XCODE_EXACT_VERSION" && "$version" != "$XCODE_EXACT_VERSION" && "$version" != "$XCODE_EXACT_VERSION.0" ]]; then
+              continue
+            fi
             if [[ -z "$BEST_VERSION" ]] || [[ "$(printf '%s\n%s\n' "$BEST_VERSION" "$version" | sort -V | tail -1)" == "$version" ]]; then
               BEST_VERSION="$version"
               XCODE_APP="$app"
@@ -1151,18 +1161,32 @@ jobs:
           done
 
           if [[ -z "$XCODE_APP" ]]; then
-            echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x installation was found on this runner."
+            echo "::error::No Xcode ${XCODE_EXACT_VERSION:-${XCODE_MAJOR_WANTED}.x} installation was found on this runner."
             ls -1 /Applications | grep '^Xcode' || true
             exit 69
           fi
           if [[ "$(printf '%s\n%s\n' "$XCODE_MIN_VERSION" "$BEST_VERSION" | sort -V | head -1)" != "$XCODE_MIN_VERSION" ]]; then
-            echo "::error::English CI requires Xcode $XCODE_MIN_VERSION or later on the 26.x track; newest found: $BEST_VERSION"
+            echo "::error::English CI requires Xcode $XCODE_MIN_VERSION or later on the ${XCODE_MAJOR_WANTED}.x track; newest found: $BEST_VERSION"
             exit 69
           fi
 
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           echo "Selected Xcode: $XCODE_APP ($BEST_VERSION)"
           xcodebuild -version
+          IOS_SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iOS SDK of this Xcode: $IOS_SDK_VERSION"
+          if [[ -n "$EXPECTED_SDK_VERSION" && "$IOS_SDK_VERSION" != "$EXPECTED_SDK_VERSION" && "$IOS_SDK_VERSION" != "$EXPECTED_SDK_VERSION.0" ]]; then
+            echo "::error::Xcode $BEST_VERSION carries the iOS $IOS_SDK_VERSION SDK, not $EXPECTED_SDK_VERSION: the package would not say $EXPECTED_SDK_VERSION truthfully."
+            exit 69
+          fi
+          # The star map has a Metal shader (GalaxyShaders.metal). Since Xcode 26 the Metal compiler is a separate Apple component;
+          # the xcode-27 image may come without it. Downloaded from Apple by xcodebuild itself, only when it is missing.
+          # Only on the 27.3 track: the macos-26 image has it and that path stays as it was.
+          if [[ -n "$XCODE_EXACT_VERSION" ]] && ! xcrun -sdk iphoneos metal --version >/dev/null 2>&1; then
+            echo 'The Metal Toolchain is not installed for this Xcode; downloading it (xcodebuild -downloadComponent MetalToolchain).'
+            xcodebuild -downloadComponent MetalToolchain || echo '::warning::The Metal Toolchain download failed; the archive step will say so if the shader cannot be compiled.'
+            xcrun -sdk iphoneos metal --version 2>&1 | head -1 || true
+          fi
           swift --version 2>&1 | head -1
           echo "Node: $(node --version)"
           echo "Runner architecture: $(uname -m)"
@@ -3157,6 +3181,28 @@ jobs:
           # so SIGNED_IPA is never written and neither altool validate nor the TestFlight upload runs.
           bash "$CI_HELPERS/check_entitlements.sh" "$VERIFY_DIR"
 
+          # SDK marker (owner, 2026-12-26): what the executables of the exported IPA say they were built with must be the SDK they were
+          # really built with. The linker writes it (LC_BUILD_VERSION "sdk"); Xcode writes DTSDKName / DTXcode into Info.plist. This
+          # only reads them and compares them with the selected Xcode: a mismatch stops the step, so nothing is validated or uploaded.
+          short_version() { printf '%s' "$1" | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/'; }
+          SDK_ACTUAL="$(short_version "$(xcrun --sdk iphoneos --show-sdk-version)")"
+          SDK_WANTED="${EXPECTED_SDK_VERSION:-$SDK_ACTUAL}"
+          sdk_failures=0
+          for bundle in "$SIGNED_APP" "$SIGNED_APP"/PlugIns/*.appex; do
+            [[ -d "$bundle" ]] || continue
+            exe_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Info.plist")"
+            marker="$(short_version "$(xcrun vtool -show-build "$bundle/$exe_name" | awk '$1 == "sdk" { v = $2 } END { print v }')")"
+            dt_sdk="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$bundle/Info.plist" 2>/dev/null || true)"
+            dt_xcode="$(/usr/libexec/PlistBuddy -c 'Print :DTXcode' "$bundle/Info.plist" 2>/dev/null || true)"
+            echo "SDK marker of $(basename "$bundle"): executable sdk ${marker:-<none>} · DTSDKName ${dt_sdk:-<none>} · DTXcode ${dt_xcode:-<none>} (selected Xcode: iOS SDK $SDK_ACTUAL)"
+            if [[ "$marker" != "$SDK_ACTUAL" || "$marker" != "$SDK_WANTED" || "$(short_version "${dt_sdk#iphoneos}")" != "$SDK_ACTUAL" ]]; then
+              echo "::error title=SDK marker::$(basename "$bundle") says sdk '${marker:-<none>}' / '${dt_sdk:-<none>}'; built with the iOS $SDK_ACTUAL SDK, expected $SDK_WANTED."
+              sdk_failures=$((sdk_failures + 1))
+            fi
+          done
+          [[ "$sdk_failures" -eq 0 ]] || exit 65
+          echo "IPA_SDK_MARKER=$SDK_ACTUAL" >> "$GITHUB_ENV"
+
           MIN_OS="$(/usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$SIGNED_APP/Info.plist" 2>/dev/null || true)"
           if [[ "$MIN_OS" != "$EXPECTED_MIN_IOS" ]]; then
             echo "::warning::MinimumOSVersion is '${MIN_OS:-<empty>}'; the project contract is $EXPECTED_MIN_IOS."
@@ -3333,6 +3379,9 @@ jobs:
             echo "- Private source: \`${PRIVATE_SOURCE_REPOSITORY}@${SOURCE_REF}\` (\`${SOURCE_SHORT_SHA:-?}\`)"
             echo "- Content: \`${CONTENT_MODE}\` from word-atlas \`${WORD_ATLAS_SHA:0:8}\` · cache hit: \`${{ steps.content_cache.outputs.cache-hit == 'true' }}\`"
             echo "- Xcode: \`$(xcodebuild -version 2>/dev/null | head -1)\` · XcodeGen \`${XCODEGEN_VERSION}\`"
+            if [[ -n "${IPA_SDK_MARKER:-}" ]]; then
+              echo "- SDK marker of the signed executables: iOS ${IPA_SDK_MARKER} (as written by the linker, checked against the selected Xcode)"
+            fi
             if [[ -n "${SIMULATOR_DESC:-}" ]]; then
               echo "- Simulator: ${SIMULATOR_DESC}"
             fi
