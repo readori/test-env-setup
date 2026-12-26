@@ -390,7 +390,7 @@ jobs:
           fail=0
           for c in guard logs privacy imports names; do python3 -I "apple/Scripts/check-$c.py" || fail=1; done
           apple/Scripts/check-release-entitlements.sh --source || fail=1
-          for c in paths symbols xcode; do python3 -I "apple/Scripts/check-$c.py" --self-test || fail=1; done
+          for c in paths symbols xcode data; do python3 -I "apple/Scripts/check-$c.py" --self-test || fail=1; done
           exit "$fail"
       - name: Swift parse check (no Apple SDK on Linux)
         working-directory: source
