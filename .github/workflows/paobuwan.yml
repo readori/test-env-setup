@@ -78,7 +78,9 @@ jobs:
   #   - signing material is created only in signed modes, after all private-source
   #     lifecycle scripts (npm ci / prebuild / pod install) have run.
   # Live Activity widget extension (T-071). Optional: refs without the extension target build as before.
-  # Opus decision (T-008, 2026-10-11): Xcode 26.4+ on the 26.x track; min iOS 16.4.
+  # Product owner decision (T-196, 2026-12-26): build with Xcode 27.3 exactly; min iOS 16.4 (T-008).
+  # The executable's SDK marker (LC_BUILD_VERSION sdk) must be the one that Xcode's linker wrote,
+  # 27.3. It is read and checked after the build; nothing here ever rewrites it.
   # Pinned like shiftmile-ci.yml / certificates-repo.yml. Upload itself uses Apple's altool.
   # Maestro CLI (smoke tests). Verify mode only, and only when e2e/ contains *.yaml.
   # MAESTRO_SHA256 must be pinned by the product owner (see T-007 draft notes); the job
@@ -90,7 +92,9 @@ jobs:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode))) }}"
     permissions: { contents: read }
     name: Build Paobuwan iOS
-    runs-on: macos-26
+    # Xcode 27 is not on the standard macos-26 image; GitHub's `xcode-27` image has it (same as
+    # shiftmile-ci.yml). PAOBUWAN_MACOS_RUNNER can override the label, e.g. xcode-27-xlarge.
+    runs-on: ${{ vars.PAOBUWAN_MACOS_RUNNER || 'xcode-27' }}
     timeout-minutes: 75
 
     env:
@@ -98,8 +102,8 @@ jobs:
       PRIVATE_SOURCE_PATH: "source"
       EXPECTED_BUNDLE_ID: "com.readori.paobuwan"
       EXPECTED_LIVE_ACTIVITY_BUNDLE_ID: "com.readori.paobuwan.LiveActivity"
-      XCODE_MAJOR_WANTED: "26"
-      XCODE_MIN_VERSION: "26.4"
+      XCODE_VERSION_WANTED: "27.3"
+      IOS_SDK_WANTED: "27.3"
       EXPECTED_MIN_IOS: "16.4"
       MATCH_GIT_URL: "https://github.com/readori/readori-certificates.git"
       MATCH_GIT_BRANCH: "main"
@@ -239,7 +243,7 @@ jobs:
           echo "Bundle ID check: PASS"
 
       # ---------------------------------------------------------------------
-      # 2. Toolchain: Node 24 (same major as the private repo's ci.yml) + Xcode 26.4+
+      # 2. Toolchain: Node 24 (same major as the private repo's ci.yml) + Xcode 27.3
       # ---------------------------------------------------------------------
       - name: Set up Node.js 24
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -248,40 +252,70 @@ jobs:
           cache: npm
           cache-dependency-path: ${{ env.PRIVATE_SOURCE_PATH }}/package-lock.json
 
-      - name: Select Xcode 26.4+
+      - name: Select Xcode 27.3
         shell: bash
         run: |
           set -euo pipefail
 
-          # Pick the newest non-beta Xcode of the wanted major by its real
-          # CFBundleShortVersionString (file names do not sort reliably).
+          # Exactly the wanted Xcode, found by its real CFBundleShortVersionString (file names do
+          # not sort reliably). Betas are refused: Apple beta build numbers end in a lowercase
+          # letter, and App Store Connect rejects beta-built binaries. A Release Candidate is used
+          # only when no released copy of the same version is installed.
           XCODE_APP=''
-          BEST_VERSION=''
+          XCODE_APP_IS_RC=''
+          INSTALLED=''
           for app in /Applications/Xcode*.app; do
             [[ -d "$app/Contents/Developer" ]] || continue
-            case "$app" in *[Bb]eta*) continue ;; esac
             version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
-            [[ "${version%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
-            if [[ -z "$BEST_VERSION" ]] || [[ "$(printf '%s\n%s\n' "$BEST_VERSION" "$version" | sort -V | tail -1)" == "$version" ]]; then
-              BEST_VERSION="$version"
+            build="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null || true)"
+            INSTALLED+="$app (${version:-?}, build ${build:-?})"$'\n'
+            [[ "$version" == "$XCODE_VERSION_WANTED" ]] || continue
+            if [[ -z "$build" || "$build" =~ [a-z]$ || "$app" == *[Bb]eta* ]]; then
+              echo "Skipping beta/unknown Xcode: $app ($version, build ${build:-?})"
+              continue
+            fi
+            real_app="$(cd "$app" && pwd -P)"
+            is_rc='false'
+            if [[ "$real_app" == *Release_Candidate* || "$real_app" == *_RC* ]]; then
+              is_rc='true'
+            fi
+            if [[ -z "$XCODE_APP" ]] || [[ "$XCODE_APP_IS_RC" == 'true' && "$is_rc" == 'false' ]]; then
               XCODE_APP="$app"
+              XCODE_APP_IS_RC="$is_rc"
             fi
           done
 
           if [[ -z "$XCODE_APP" ]]; then
-            echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x installation was found on this runner."
-            ls -1 /Applications | grep '^Xcode' || true
-            exit 69
-          fi
-          if [[ "$(printf '%s\n%s\n' "$XCODE_MIN_VERSION" "$BEST_VERSION" | sort -V | head -1)" != "$XCODE_MIN_VERSION" ]]; then
-            echo "::error::Paobuwan CI requires Xcode $XCODE_MIN_VERSION or later on the 26.x track; newest found: $BEST_VERSION"
+            echo "::error::Xcode $XCODE_VERSION_WANTED (not a beta) is not installed on this runner."
+            echo 'Installed Xcode copies:'
+            printf '%s' "$INSTALLED"
             exit 69
           fi
 
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
-          echo "Selected Xcode: $XCODE_APP ($BEST_VERSION)"
+          echo "Selected Xcode: $XCODE_APP (release candidate: $XCODE_APP_IS_RC)"
+
+          XCODE_VERSION="$(xcodebuild -version | awk 'NR==1 {print $2}')"
+          XCODE_BUILD="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+          if [[ "$XCODE_VERSION" != "$XCODE_VERSION_WANTED" ]]; then
+            echo "::error::Paobuwan CI requires Xcode $XCODE_VERSION_WANTED; xcodebuild reports $XCODE_VERSION."
+            exit 69
+          fi
+          if [[ "$XCODE_BUILD" =~ [a-z]$ ]]; then
+            echo "::error::Selected Xcode $XCODE_VERSION ($XCODE_BUILD) is a beta; App Store Connect will refuse the build."
+            exit 69
+          fi
+
+          # The SDK this Xcode really ships. The executable's SDK marker is compared with it later.
+          IOS_SDK_VERSION="$(xcrun --sdk iphoneos --show-sdk-version)"
+          if [[ "$IOS_SDK_VERSION" != "$IOS_SDK_WANTED" ]]; then
+            echo "::error::Xcode $XCODE_VERSION ships the iPhoneOS $IOS_SDK_VERSION SDK, not $IOS_SDK_WANTED. The SDK marker is never rewritten, so this build stops here."
+            exit 69
+          fi
+          echo "IOS_SDK_VERSION=$IOS_SDK_VERSION" >> "$GITHUB_ENV"
+
           xcodebuild -version
-          echo "iPhoneOS SDK: $(xcrun --sdk iphoneos --show-sdk-version)"
+          echo "iPhoneOS SDK: $IOS_SDK_VERSION"
           echo "Runner architecture: $(uname -m)"
 
       # ---------------------------------------------------------------------
@@ -455,22 +489,34 @@ jobs:
         run: |
           set -euo pipefail
 
-          SIMULATOR_UDID="$(xcrun simctl list devices available -j | /usr/bin/python3 -c '
-          import json, sys
-          payload = json.load(sys.stdin)
-          devices = [
-              device
-              for runtime, runtime_devices in payload.get("devices", {}).items()
-              if "SimRuntime.iOS" in runtime
-              for device in runtime_devices
-              if device.get("isAvailable") and device.get("name", "").startswith("iPhone")
-          ]
-          print(devices[0]["udid"] if devices else "")
+          # Ask xcodebuild which simulators the selected Xcode can use for this scheme, and take
+          # the iPhone with the newest iOS. simctl also lists devices whose runtime the selected
+          # Xcode cannot build for (shiftmile-ci.yml run #22: first simctl device, "Unable to find
+          # a device").
+          DESTINATIONS="$(xcodebuild -showdestinations -workspace "$WORKSPACE_PATH" -scheme "$SCHEME" 2>&1 || true)"
+          SIMULATOR_UDID="$(printf '%s\n' "$DESTINATIONS" | /usr/bin/python3 -c '
+          import re, sys
+          best = None
+          for line in sys.stdin:
+              if "platform:iOS Simulator" not in line or "placeholder" in line or "error:" in line:
+                  continue
+              ident = re.search(r"id:([0-9A-Fa-f-]{36})", line)
+              name = re.search(r"name:iPhone", line)
+              os_match = re.search(r"OS:([0-9.]+)", line)
+              if not ident or not name:
+                  continue
+              version = tuple(int(part) for part in os_match.group(1).split(".") if part) if os_match else (0,)
+              if best is None or version > best[0]:
+                  best = (version, ident.group(1))
+          print(best[1] if best else "")
           ')"
 
           if [[ -z "$SIMULATOR_UDID" ]]; then
-            xcrun simctl list devices available
-            echo '::error::No available iPhone Simulator was found.'
+            echo '::error::The selected Xcode lists no usable iPhone Simulator for this scheme.'
+            echo '--- simctl runtimes'
+            xcrun simctl list runtimes || true
+            echo '--- simctl devices'
+            xcrun simctl list devices available || true
             exit 69
           fi
 
@@ -536,6 +582,16 @@ jobs:
             echo "::error::Built app CFBundleShortVersionString is '$BUILT_VERSION', expected $APP_VERSION."
             exit 65
           }
+
+          # SDK marker of the executable (LC_BUILD_VERSION sdk): read only, never rewritten.
+          APP_EXECUTABLE="$APP_PATH/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP_PATH/Info.plist")"
+          BINARY_SDK_MARKER="$(xcrun vtool -show-build "$APP_EXECUTABLE" | awk '$1 == "sdk" && !seen {print $2; seen = 1}')"
+          [[ "$BINARY_SDK_MARKER" == "$IOS_SDK_VERSION" ]] || {
+            echo "::error::Simulator executable SDK marker is '${BINARY_SDK_MARKER:-<none>}', expected $IOS_SDK_VERSION (the SDK of the selected Xcode)."
+            exit 65
+          }
+          echo "BINARY_SDK_MARKER=$BINARY_SDK_MARKER" >> "$GITHUB_ENV"
+          echo "Executable SDK marker: $BINARY_SDK_MARKER"
 
           if [[ "$HAS_LIVE_ACTIVITY" == 'true' ]]; then
             APPEX_PATH="$APP_PATH/PlugIns/LiveActivityExtension.appex"
@@ -1294,6 +1350,34 @@ jobs:
             exit 65
           }
 
+          # SDK marker of the shipped executables (LC_BUILD_VERSION sdk): what the selected Xcode's
+          # linker wrote. Read only; this workflow never rewrites it.
+          sdk_marker_of() {
+            xcrun vtool -show-build "$1" | awk '$1 == "sdk" && !seen {print $2; seen = 1}'
+          }
+          SIGNED_EXECUTABLE="$SIGNED_APP/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$SIGNED_APP/Info.plist")"
+          BINARY_SDK_MARKER="$(sdk_marker_of "$SIGNED_EXECUTABLE")"
+          [[ "$BINARY_SDK_MARKER" == "$IOS_SDK_VERSION" ]] || {
+            echo "::error::Signed executable SDK marker is '${BINARY_SDK_MARKER:-<none>}', expected $IOS_SDK_VERSION (the SDK of the selected Xcode)."
+            exit 65
+          }
+          SIGNED_DTSDK="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$SIGNED_APP/Info.plist" 2>/dev/null || true)"
+          [[ "$SIGNED_DTSDK" == "iphoneos$IOS_SDK_VERSION" ]] || {
+            echo "::error::Signed IPA DTSDKName is '${SIGNED_DTSDK:-<none>}', expected iphoneos$IOS_SDK_VERSION."
+            exit 65
+          }
+          SIGNED_APPEX_FOR_SDK="$SIGNED_APP/PlugIns/LiveActivityExtension.appex"
+          if [[ -d "$SIGNED_APPEX_FOR_SDK" ]]; then
+            APPEX_EXECUTABLE="$SIGNED_APPEX_FOR_SDK/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$SIGNED_APPEX_FOR_SDK/Info.plist")"
+            APPEX_SDK_MARKER="$(sdk_marker_of "$APPEX_EXECUTABLE")"
+            [[ "$APPEX_SDK_MARKER" == "$IOS_SDK_VERSION" ]] || {
+              echo "::error::Live Activity extension SDK marker is '${APPEX_SDK_MARKER:-<none>}', expected $IOS_SDK_VERSION."
+              exit 65
+            }
+          fi
+          echo "BINARY_SDK_MARKER=$BINARY_SDK_MARKER" >> "$GITHUB_ENV"
+          echo "Executable SDK marker: $BINARY_SDK_MARKER (DTSDKName $SIGNED_DTSDK)"
+
           if [[ "$HAS_LIVE_ACTIVITY" == 'true' ]]; then
             SIGNED_APPEX="$SIGNED_APP/PlugIns/LiveActivityExtension.appex"
             [[ -d "$SIGNED_APPEX" ]] || {
@@ -1420,6 +1504,7 @@ jobs:
             fi
             echo "- Private source: \`${PRIVATE_SOURCE_REPOSITORY}@${SOURCE_REF}\` (\`${SOURCE_SHORT_SHA}\`)"
             echo "- Xcode: \`$(xcodebuild -version | head -1)\`"
+            echo "- iPhoneOS SDK: \`${IOS_SDK_VERSION:-?}\`; executable SDK marker read back from the binary: \`${BINARY_SDK_MARKER:-not checked}\`"
             if [[ "$MODE" == 'verify' ]]; then
               echo '- Simulator build: passed (Maestro smoke runs only when e2e/ has flows)'
             fi
