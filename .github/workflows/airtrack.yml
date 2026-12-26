@@ -1617,7 +1617,7 @@ jobs:
           code /api/v1/airports/LAX/health > /dev/null
           say "$(jq -r '"version=\(.data.version) source=\(.data.sourceStatus) via=\(.data.lastIngestVia) last_success=\(.data.lastSuccessAt)"' "$RUNNER_TEMP/body" 2>/dev/null || echo 'health=unreadable')"
           # Whether aircraft positions and timetables arrive is told, not required: they come from other jobs.
-          for a in LAX BUR LGB SNA ONT; do
+          for a in LAX BUR LGB SNA ONT SFO LAS HNL DEN ORD JFK; do
             code "/api/v1/airports/$a/health" > /dev/null
             say "$(A="$a" jq -r '"timetable_\(env.A | ascii_downcase)=flights \(.data.feed.count // 0), made \(.data.feed.at // "never"), feed heard \(.data.feed.heardAt // "never")"' "$RUNNER_TEMP/body" 2>/dev/null || echo "timetable_${a,,}=unreadable")"
           done
@@ -2263,7 +2263,7 @@ jobs:
     needs: [deploy-request, deploy-vm]
     if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'feed') && needs.deploy-vm.result == 'success') }}"
     runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
-    timeout-minutes: 45
+    timeout-minutes: 75
     env:
       WORKER_NAME: "airtrack"
       D1_NAME: "airtrack"
@@ -2292,7 +2292,7 @@ jobs:
         echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
         echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
         $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^replay_[a-z_]+=" | tail -4;
-        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -22;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -30;
         echo "swim_disk_mb=$($D exec airtrack-feed du -sm /data/swim 2>/dev/null | cut -f1)";
         fi
     steps:
@@ -2353,7 +2353,7 @@ jobs:
           token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
           echo "::add-mask::$token"
           umask 077
-          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=private\n' \
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nSWIM_MAX_MEGABYTES=6144\nNODE_OPTIONS=--max-old-space-size=1536\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=private\n' \
             "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" "$PREVIEW_DOMAIN" "$token" > "$RUNNER_TEMP/feed.env"
           echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -2387,7 +2387,9 @@ jobs:
           vm() { bash "$RUNNER_TEMP/ssh/vm.sh" "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
           vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/feed.env; echo env=staged' < "$RUNNER_TEMP/feed.env"
           rm -f "$RUNNER_TEMP/feed.env"
-          T=1000 vm "S=$SHA"'
+          # 48 airports (2026-12-26): the recording of two days is some 15 times what five airports made, and it is read before the
+          # connection opens, so the wait is longer; the heap and the container are sized for the whole list.
+          T=2100 vm "S=$SHA"'
             $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
             had=$($D inspect -f "{{.State.Running}}" airtrack-swimtest 2>/dev/null || true)
             $D stop -t 20 airtrack-swimtest >/dev/null 2>&1
@@ -2395,14 +2397,14 @@ jobs:
             back() { if [ "$had" = true ]; then $D start airtrack-swimtest >/dev/null 2>&1 && echo recorder=back; fi; }
             rc=0
             $D run -d --name airtrack-feed --restart no --read-only --tmpfs /tmp:size=16m \
-              --cpus 1 --memory 640m --pids-limit 192 --cap-drop ALL --security-opt no-new-privileges \
+              --cpus 2 --memory 2g --pids-limit 192 --cap-drop ALL --security-opt no-new-privileges \
               --log-opt max-size=1m --log-opt max-file=3 -v airtrack-swimtest-data:/data \
               --env-file ~/airtrack/feed.env "airtrack-feed:$S" >/dev/null || rc=$?
             rm -f ~/airtrack/feed.env
             [ $rc -eq 0 ] || { echo feed=not_started; back; exit 7; }
             l=""
             # It reads the recording before it connects, which takes minutes.
-            for i in $(seq 1 160); do
+            for i in $(seq 1 380); do
               sleep 5
               l=$($D logs airtrack-feed 2>&1 | grep -E "^connection=" | tail -1)
               [ -n "$l" ] && break
