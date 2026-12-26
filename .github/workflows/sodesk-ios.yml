@@ -2,10 +2,11 @@
 #
 # Public CI repository -> source repository: env SOURCE_REPOSITORY. Copy this file to .github/workflows/ in the CI repo.
 #
-#   verify : Xcode 26.x + Go from go.mod -> mobile/ios/build-xcframework.sh (gomobile bind
+#   verify : Xcode 27.3 + Go from go.mod -> mobile/ios/build-xcframework.sh (gomobile bind
 #            -target=ios,iossimulator of mobile/remohopcore -> mobile/ios/build/Remohopcore.xcframework)
 #            -> simulator build of mobile/ios/RemoHop.xcodeproj with no signing -> xcodebuild test of
-#            RemoHopTests on an iOS simulator. Also runs the Go tests of internal/mobile on macOS.
+#            RemoHopTests on an iOS simulator. The app is also built unsigned for a device (Release), as
+#            testflight builds it, and the SDK marker of its executables is checked. Also runs the Go tests of internal/mobile on macOS.
 #            Then the end-to-end test: a `remohop host` is started on the runner (loopback only, a
 #            random one-run password) and RemoHopTests/GatewayE2ETests runs inside the app on the
 #            simulator: connect form -> connect to the host by address and password -> a command
@@ -18,9 +19,9 @@
 #                it to the shared Match repo (readori/readori-certificates), signed by the
 #                EXISTING shared Apple Distribution identity (never creates certificates, never
 #                touches other apps' profiles). Needs confirm=WRITE. No source checkout.
-#   testflight : Xcode 26.x + Go -> gomobile xcframework (as verify) -> Match (readonly) -> signed
+#   testflight : Xcode 27.3 + Go -> gomobile xcframework (as verify) -> Match (readonly) -> signed
 #                archive of the RemoHop scheme (generic iOS device, manual signing, Apple
-#                Distribution + the Match profile) -> IPA -> altool validate -> altool upload.
+#                Distribution + the Match profile) -> IPA -> SDK marker check -> altool validate -> altool upload.
 #                CFBundleVersion = build_number input, or (empty) the latest TestFlight build of the
 #                project's marketing version + 1, so every new version starts at build 1.
 #                The marketing version (CFBundleShortVersionString) stays whatever the Xcode
@@ -49,6 +50,11 @@
 #                7-day artifact remohop-ios-capture (<device>/<locale>/<n>-<screen>.png) for the poster
 #                build in mobile/ios/store-art. Push requests need [sodesk-ios-capture] in the commit
 #                message (own concurrency group, never cancelled, cancels nothing).
+#
+# Xcode: the app is built with exactly Xcode 27.3 on the xcode-27 runner (owner, 2026-12-26). What the
+# executables say they were built with (LC_BUILD_VERSION "sdk") is what Xcode's linker wrote: it is
+# compared with the selected Xcode's SDK and never rewritten. Only capture and dispatched screenshots
+# stay on Xcode 26.x and macos-26: they make store pictures, not a package.
 #
 # Triggers: workflow_dispatch (modes verify, profile, testflight, metadata, screenshots), or a push to main that
 # changes ci-requests/sodesk-ios.env (how the project's AI engineer requests a run; verify by
@@ -138,7 +144,8 @@ env:
   BROADCAST_BUNDLE_ID: com.remohop.app.broadcast
   BROADCAST_BUNDLE_ID_NAME: RemoHop Broadcast
   APP_GROUP_ID: group.com.remohop.app
-  XCODE_MAJOR_WANTED: '26'
+  # '27.3' = exactly that version, '26' = the newest 26.x. Keep the condition the same as in runs-on.
+  XCODE_WANTED: ${{ ((github.event_name == 'push' && contains(github.event.head_commit.message, '[sodesk-ios-capture]')) || inputs.mode == 'capture' || inputs.mode == 'screenshots') && '26' || '27.3' }}
   MATCH_GIT_URL: https://github.com/readori/readori-certificates.git
   MATCH_GIT_BRANCH: main
   FASTLANE_VERSION: '2.238.0'
@@ -148,7 +155,7 @@ env:
 jobs:
   ios:
     name: Build RemoHop iOS
-    runs-on: macos-26
+    runs-on: ${{ ((github.event_name == 'push' && contains(github.event.head_commit.message, '[sodesk-ios-capture]')) || inputs.mode == 'capture' || inputs.mode == 'screenshots') && 'macos-26' || 'xcode-27' }}
     timeout-minutes: 150
     defaults:
       run:
@@ -354,21 +361,54 @@ jobs:
           print('Export compliance config: ' + (ec or 'not set (answer it in App Store Connect)'))
           PY
 
-      - name: Select Xcode 26.x
+      - name: Select Xcode (27.3; 26.x for capture and screenshots)
         if: steps.layout.outputs.ready == 'true' || env.MODE == 'profile'
         run: |
           set -euo pipefail
-          XCODE_APP=''; BEST=''
+          XCODE_APP=''; BEST=''; INSTALLED=''
           for app in /Applications/Xcode*.app; do
             [[ -d "$app/Contents/Developer" ]] || continue
-            case "$app" in *[Bb]eta*) continue ;; esac
             v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist" 2>/dev/null || true)"
-            [[ "${v%%.*}" == "$XCODE_MAJOR_WANTED" ]] || continue
+            build="$(/usr/libexec/PlistBuddy -c 'Print :ProductBuildVersion' "$app/Contents/version.plist" 2>/dev/null || true)"
+            INSTALLED+="  $app (${v:-?}, build ${build:-?})"$'\n'
+            # Betas are refused: their build numbers end in a lowercase letter, and App Store Connect rejects what they build.
+            case "$app" in *[Bb]eta*) continue ;; esac
+            [[ -n "$build" && ! "$build" =~ [a-z]$ ]] || continue
+            case "$XCODE_WANTED" in
+              *.*) [[ "$v" == "$XCODE_WANTED" || "$v" == "$XCODE_WANTED.0" ]] || continue ;;
+              *)   [[ "${v%%.*}" == "$XCODE_WANTED" ]] || continue ;;
+            esac
             if [[ -z "$BEST" ]] || [[ "$(printf '%s\n%s\n' "$BEST" "$v" | sort -V | tail -1)" == "$v" ]]; then BEST="$v"; XCODE_APP="$app"; fi
           done
-          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode ${XCODE_MAJOR_WANTED}.x on this runner."; ls -1 /Applications | grep '^Xcode' || true; exit 69; }
+          [[ -n "$XCODE_APP" ]] || { echo "::error::No Xcode $XCODE_WANTED on this runner."; printf 'Installed:\n%s' "$INSTALLED"; exit 69; }
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-version | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/')"
+          echo "iOS SDK of this Xcode: $IOS_SDK"
+          if [[ "$XCODE_WANTED" == *.* && "$IOS_SDK" != "$XCODE_WANTED" ]]; then
+            echo "::error::Xcode $BEST ships the iOS $IOS_SDK SDK, not $XCODE_WANTED: the executables could not truthfully say $XCODE_WANTED."
+            exit 69
+          fi
+          echo "IOS_SDK=$IOS_SDK" >> "$GITHUB_ENV"
+          # check_sdk_marker APP: the app's executable and its extension's must carry the SDK of the
+          # selected Xcode, as the linker wrote it; Info.plist must name the same SDK. Read only.
+          cat > "$RUNNER_TEMP/check-sdk-marker.sh" <<'SH'
+          set -euo pipefail
+          short() { printf '%s' "$1" | sed -E 's/^([0-9]+\.[0-9]+)\.0$/\1/'; }
+          bad=0; n=0
+          for b in "$1" "$1"/PlugIns/*.appex; do
+            [[ -d "$b" ]] || continue
+            exe="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$b/Info.plist")"
+            markers="$(xcrun vtool -show-build "$b/$exe" | awk '$1 == "sdk" {print $2}' | sort -u)"
+            dt="$(/usr/libexec/PlistBuddy -c 'Print :DTSDKName' "$b/Info.plist" 2>/dev/null || true)"
+            echo "SDK marker of $(basename "$b"): executable ${markers:-none}, Info.plist ${dt:-none} (Xcode's iOS SDK: $IOS_SDK)"
+            n=$((n + 1))
+            [[ "$(short "$markers")" == "$IOS_SDK" && "$(short "${dt#iphoneos}")" == "$IOS_SDK" ]] || { echo "::error::$(basename "$b") does not say it was built with the iOS $IOS_SDK SDK."; bad=1; }
+          done
+          [[ "$n" -eq 2 ]] || { echo "::error::expected the app and one extension, checked $n."; bad=1; }
+          [[ "$bad" -eq 0 ]] || exit 65
+          echo "- SDK marker of the app's and the extension's executable: iOS $IOS_SDK, as Xcode's linker wrote it: PASS" >> "$GITHUB_STEP_SUMMARY"
+          SH
 
       - name: Set up Go (version from go.mod)
         if: steps.layout.outputs.ready == 'true' && env.MODE != 'metadata' && env.MODE != 'submit'
@@ -396,6 +436,25 @@ jobs:
           XCF=mobile/ios/build/Remohopcore.xcframework
           [[ -f "$XCF/Info.plist" ]] || { echo '::error::XCFramework was not produced.'; exit 65; }
           echo "XCFramework: $(du -sh "$XCF" | cut -f1) · slices: $(ls "$XCF" | grep -v Info.plist | tr '\n' ' ')"
+
+      # The package as testflight builds it, without the signature: it shows before a release that the
+      # device build works with this Xcode and that the executables carry its SDK.
+      - name: Build for a device (Release, no signing) and check the SDK marker
+        if: steps.layout.outputs.ready == 'true' && env.MODE == 'verify'
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        run: |
+          set -euo pipefail
+          DD="$RUNNER_TEMP/DerivedData-remohop-device"
+          xcodebuild build -quiet \
+            -project mobile/ios/RemoHop.xcodeproj -scheme RemoHop -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$DD" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" \
+            CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/device-build.log" 2>&1 \
+            || { grep -E 'error:|FAILED' "$RUNNER_TEMP/device-build.log" | cut -c1-400 | sort -u | head -n 40; echo '::error::the device build failed.'; exit 65; }
+          APP="$(find "$DD/Build/Products/Release-iphoneos" -maxdepth 1 -type d -name 'RemoHop.app' -print -quit)"
+          [[ -n "$APP" ]] || { echo '::error::the device .app was not produced.'; exit 65; }
+          bash "$RUNNER_TEMP/check-sdk-marker.sh" "$APP"
+          rm -rf "$DD"
 
       - name: Build for iOS Simulator (no signing)
         if: steps.layout.outputs.ready == 'true' && env.MODE == 'verify'
@@ -1309,6 +1368,8 @@ jobs:
               || { echo "::error::$(basename "$target") is not signed with the App Group $APP_GROUP_ID"; exit 65; }
           done
           echo "Extension: embedded, $BROADCAST_BUNDLE_ID $VERSION ($BUILD_NUMBER), App Group on both: OK"
+          # A wrong marker stops here: SIGNED_IPA is not set, nothing is validated or uploaded.
+          bash "$RUNNER_TEMP/check-sdk-marker.sh" "$APP"
           test -f "$APP/remohop-mobile.js" || { echo '::error::App bundle has no remohop-mobile.js'; exit 65; }
           # What App Store processing needs (a missing piece is rejected by altool validate or processing).
           # The icon name may be a top-level key or sit inside CFBundleIcons (Xcode versions differ); a
