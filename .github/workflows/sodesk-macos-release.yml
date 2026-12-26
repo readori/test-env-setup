@@ -5,8 +5,8 @@
 #
 # Public CI repository -> source repository: env SOURCE_REPOSITORY.
 #
-#   release : build remohop for darwin/arm64 and darwin/amd64 (CGO_ENABLED=0, the Makefile's release
-#             flags) -> lipo into one universal binary -> codesign with the Developer ID
+#   release : build remohop for darwin/arm64 and darwin/amd64 (the Makefile's release flags; linked with
+#             the Xcode that the source's packaging/macos-sdk names, see below) -> lipo into one universal binary -> codesign with the Developer ID
 #             Application certificate, hardened runtime, secure timestamp, no entitlements ->
 #             zip -> notarize with notarytool (App Store Connect API key) -> verify the
 #             signature, the notarization and Gatekeeper's verdict -> run the signed binary:
@@ -21,6 +21,12 @@
 #             spctl --assess --type execute (Notarized Developer ID), a quarantined copy unpacked from
 #             the zip passes Gatekeeper and runs, the app's UI server answers (quick --no-open), and
 #             LaunchServices starts the bundle (open -n).
+#
+# Xcode: the programs are linked by Xcode 27.3 (owner, 2026-12-26) through the source's
+# scripts/build-darwin.sh, which finds that Xcode, and stops unless the SDK marker that its linker wrote
+# (LC_BUILD_VERSION sdk) is that Xcode's SDK; nothing rewrites it. Refs from before that script are built
+# as they were, by Go's own linker (marker 12.0). After stapling, the source's scripts/machocmp must find
+# the signed files to be the code built above plus the signature, as the RemoHop release checks again.
 #
 # By default nothing is uploaded: no artifacts, no release. The summary reports the SHA-256 of
 # the signed binary and of the notarized zip. The exception is the release hand-off below.
@@ -108,7 +114,7 @@ env:
 jobs:
   release:
     name: Sign and notarize remohop
-    runs-on: macos-latest
+    runs-on: xcode-27
     timeout-minutes: 60
     defaults:
       run:
@@ -185,8 +191,8 @@ jobs:
           go-version-file: source/go.mod
           cache: false
 
-      # The Makefile's release build (LDFLAGS: -s -w -X …/internal/cli.Version=VERSION, -trimpath,
-      # CGO_ENABLED=0), once per architecture, joined with lipo.
+      # The Makefile's release build (LDFLAGS: -s -w -X …/internal/cli.Version=VERSION, -trimpath),
+      # once per architecture, joined with lipo.
       - name: Build the universal binary
         working-directory: source
         run: |
@@ -197,9 +203,16 @@ jobs:
           grep -q 'internal/cli.Version=' Makefile || { echo '::error::the Makefile no longer sets internal/cli.Version; update this workflow.'; exit 65; }
           OUT="$RUNNER_TEMP/remohop-release"; rm -rf "$OUT"; mkdir -p "$OUT"
           LDFLAGS="-s -w -X github.com/readori/RemoHop/internal/cli.Version=$VERSION"
-          for arch in arm64 amd64; do
-            CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/remohop-darwin-$arch" ./cmd/remohop
-          done
+          LINKER="Go's linker"
+          if [[ -x scripts/build-darwin.sh ]]; then
+            LDFLAGS="$LDFLAGS" scripts/build-darwin.sh ./cmd/remohop "$OUT/remohop-darwin" | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g"
+            LINKER="Xcode $(tr -d '[:space:]' < packaging/macos-sdk), SDK marker checked"
+            echo 'MACOS_LINKER=xcode' >> "$GITHUB_ENV"
+          else
+            for arch in arm64 amd64; do
+              CGO_ENABLED=0 GOOS=darwin GOARCH="$arch" go build -trimpath -ldflags "$LDFLAGS" -o "$OUT/remohop-darwin-$arch" ./cmd/remohop
+            done
+          fi
           lipo -create -output "$OUT/remohop" "$OUT/remohop-darwin-arm64" "$OUT/remohop-darwin-amd64"
           chmod 755 "$OUT/remohop"
           ARCHS="$(lipo -archs "$OUT/remohop")"
@@ -217,7 +230,7 @@ jobs:
           {
             echo '### RemoHop macOS release'; echo
             echo "- Source: \`$SOURCE_REPOSITORY@${C:0:8}\` (ref \`$SOURCE_REF\`), version \`$VERSION\`, $(go version | cut -d' ' -f3), macOS $(sw_vers -productVersion)"
-            echo "- Universal binary: \`$ARCHS\`, $(du -h "$OUT/remohop" | cut -f1), CGO off, system libraries only"
+            echo "- Universal binary: \`$ARCHS\`, $(du -h "$OUT/remohop" | cut -f1), linked by $LINKER, system libraries only"
           } >> "$GITHUB_STEP_SUMMARY"
 
       # RemoHop.app: packaging/quick/build.sh with TARGETS=macos (the same release flags, the
@@ -251,6 +264,8 @@ jobs:
           LIBS="$(otool -L "$BIN" | awk '$0 !~ /:$/ && $1 !~ /^\/(usr\/lib|System)\// {print $1}' | sort -u | tr '\n' ' ')"
           [[ -z "$LIBS" ]] || { echo "::error::RemoHop.app links non-system libraries: $LIBS"; exit 65; }
           echo "APP=$APP" >> "$GITHUB_ENV"
+          # Unsigned copies, for the comparison after signing.
+          mkdir -p "$RUNNER_TEMP/unsigned"; for a in "$Q"/macos/*.app; do ditto "$a" "$RUNNER_TEMP/unsigned/$(basename "$a")"; done
           echo "built RemoHop.app $BID $BVER ($ARCHS), $(du -sh "$APP" | cut -f1)"
           echo "- RemoHop.app: \`$BID\` $BVER, \`$ARCHS\`, $(du -sh "$APP" | cut -f1), licenses in Contents/Resources" >> "$GITHUB_STEP_SUMMARY"
           # Quick support (refs with the desktop app): the same program as RemoHop-QuickSupport in a
@@ -688,6 +703,24 @@ jobs:
             echo "- SHA-256 \`RemoHop-QuickSupport-macos.zip\`: \`$SHA_SZIP\`"
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$FAILED"
+
+      # After stapling: the comparison wants the ticket in the bundles, as they are released.
+      - name: The signed files are the built code plus the signature
+        if: env.MACOS_LINKER == 'xcode' && env.APP != ''
+        working-directory: source
+        env:
+          TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          go build -o "$RUNNER_TEMP/machocmp" ./scripts/machocmp
+          cmp() { "$RUNNER_TEMP/machocmp" -runtime -team "$TEAM_ID" "$@" 2>&1 | sed -e "s#$RUNNER_TEMP#\$RUNNER_TEMP#g" | cut -c1-300; }
+          cmp -id "$SIGN_IDENTIFIER" "$OUT/remohop" "$OUT/remohop-darwin-arm64" "$OUT/remohop-darwin-amd64"
+          cmp -id com.remohop.quick -entitlements packaging/quick/RemoHop.entitlements -app "$APP" "$RUNNER_TEMP/unsigned/RemoHop.app"
+          [[ -z "${SAPP:-}" ]] || cmp -id com.remohop.quicksupport -entitlements packaging/quick/RemoHop.entitlements -app "$SAPP" "$RUNNER_TEMP/unsigned/RemoHop Quick Support.app"
+          for f in "$OUT/remohop" "$APP/Contents/MacOS/RemoHop"; do
+            echo "$(basename "$f"): minos and sdk $(xcrun vtool -show-build "$f" | awk '$1 == "minos" || $1 == "sdk" {print $1, $2}' | sort -u | tr '\n' ' ')"
+          done
+          echo '- Signed files: the built code plus the signature (scripts/machocmp): PASS' >> "$GITHUB_STEP_SUMMARY"
 
       # The usual Mac download: a disk image with the stapled app and an Applications link, so the
       # user drags RemoHop into Applications. The image itself is signed, notarized and stapled, so
