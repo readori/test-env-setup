@@ -563,13 +563,15 @@ jobs:
           print(best[1] if best else "")')"
           if [[ -z "$UDID" ]]; then
             # An image without a ready device of that name: one is made on its newest iOS runtime.
-            # The runtimes can still be mounting when the job starts, and the newest listed is then one
-            # the phone cannot run: every runtime is tried, newest first, and the list is read again.
+            # A version can be listed twice, once for one model only (…iOS-27-2-iPhone19-4), in either order:
+            # the plain one goes first. Every runtime is tried, newest first, and the list is read again, as
+            # the runtimes can still be mounting. simctl says why it failed where the id would be.
             for attempt in 1 2 3 4 5 6; do
-              RTS="$(xcrun simctl list runtimes available -j | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x.get("platform")=="iOS" or x["identifier"].rsplit(".",1)[-1].startswith("iOS-")]; r.sort(key=lambda x: tuple(int(p) for p in x["version"].split(".")), reverse=True); print(" ".join(x["identifier"] for x in r))')"
+              RTS="$(xcrun simctl list runtimes available -j | python3 -c 'import json,sys; r=[x for x in json.load(sys.stdin)["runtimes"] if x.get("platform")=="iOS" or x["identifier"].rsplit(".",1)[-1].startswith("iOS-")]; plain=lambda x: x["identifier"].rsplit("iOS-",1)[-1].replace("-","").isdigit(); r.sort(key=lambda x: (tuple(int(p) for p in x["version"].split(".")), plain(x)), reverse=True); print(" ".join(x["identifier"] for x in r))')"
               for RT in $RTS; do
                 UDID="$(xcrun simctl create 'AirTrack iPhone 17 Pro' 'iPhone 17 Pro' "$RT" 2>/dev/null || xcrun simctl create 'AirTrack iPhone 16 Pro' 'iPhone 16 Pro' "$RT" 2>/dev/null || true)"
-                [[ -n "$UDID" ]] && break 2
+                [[ "$UDID" =~ ^[0-9A-F-]{36}$ ]] && break 2
+                UDID=""
               done
               echo "No phone could be made yet on: $(for r in $RTS; do printf '%s ' "${r##*.}"; done)(try $attempt)"; sleep 20
             done
