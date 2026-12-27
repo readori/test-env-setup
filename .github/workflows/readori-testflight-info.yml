@@ -1,0 +1,107 @@
+name: Readori TestFlight info
+run-name: "Readori TestFlight info · ${{ inputs.mode }} · ${{ inputs.app_version }} (${{ inputs.build_number }})"
+
+# Fills in the TestFlight page for Readori (test information per locale, "What to Test" for one build)
+# from the private repo's scripts/testflight/info.json. Needs no Mac.
+#   show  : read-only.   apply : writes, then reads back.
+# Submits nothing for review and never writes the review contact.
+# This log is public: the script prints locales, field names, states and counts only -
+# no address, name, id or text.
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "show = read-only | apply = write, then read back"
+        type: choice
+        options:
+          - show
+          - apply
+        default: show
+      app_version:
+        description: "Marketing version of the build whose What to Test is shown / written (e.g. 1.1.7). Blank = test information only"
+        required: false
+        default: ""
+      build_number:
+        description: "Build number (e.g. 12). Blank = test information only"
+        required: false
+        default: ""
+      overwrite:
+        description: "apply only: no = fill empty test information fields | yes = also replace fields that are already filled in"
+        type: choice
+        options:
+          - "no"
+          - "yes"
+        default: "no"
+      ref:
+        description: "Private readori/readori branch or SHA holding scripts/testflight"
+        required: false
+        default: "master"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: readori-testflight-info
+  cancel-in-progress: false
+
+jobs:
+  testflight-info:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: production
+    steps:
+      - name: Install private repository SSH key
+        env:
+          PRIVATE_REPO_KEY: ${{ secrets.PRIVATE_REPO_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$PRIVATE_REPO_KEY" || { echo "::error::PRIVATE_REPO_KEY is required"; exit 1; }
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          ssh-keyscan github.com >> ~/.ssh/known_hosts 2>/dev/null
+          printf '%s\n' "$PRIVATE_REPO_KEY" > ~/.ssh/app_key
+          chmod 600 ~/.ssh/app_key
+          cat > ~/.ssh/config <<'CONF'
+          Host github-app
+            HostName github.com
+            User git
+            IdentityFile ~/.ssh/app_key
+            IdentitiesOnly yes
+          CONF
+          chmod 600 ~/.ssh/config
+
+      - name: Fetch scripts/testflight from readori/readori
+        env:
+          REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          case "$REF" in
+            ""|-*|*[!A-Za-z0-9._/-]*) echo "::error::ref must be a plain branch name or SHA"; exit 1 ;;
+          esac
+          git clone --quiet --no-checkout --filter=blob:none git@github-app:readori/readori.git source
+          git -C source sparse-checkout set --no-cone scripts/testflight
+          git -C source checkout --quiet "$REF"
+          echo "[clone] $(git -C source rev-parse --short HEAD)"
+          test -f source/scripts/testflight/testflight_info.mjs
+          test -f source/scripts/testflight/info.json
+
+      - name: Fill in
+        env:
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          MODE: ${{ inputs.mode }}
+          APP_VERSION: ${{ inputs.app_version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          OVERWRITE: ${{ inputs.overwrite }}
+        run: |
+          set -euo pipefail
+          case "$MODE" in show|apply) ;; *) echo "::error::mode must be show or apply"; exit 1 ;; esac
+          case "$APP_VERSION$BUILD_NUMBER" in *[!0-9.]*) echo "::error::version and build must be digits and dots"; exit 1 ;; esac
+          node --version
+          node source/scripts/testflight/testflight_info.mjs "$MODE"
+
+      - name: Remove key
+        if: always()
+        run: rm -f ~/.ssh/app_key
