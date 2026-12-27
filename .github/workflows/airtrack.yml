@@ -1646,6 +1646,15 @@ jobs:
             code "/api/v1/airports/$a/health" > /dev/null
             say "$(A="$a" jq -r '"timetable_\(env.A | ascii_downcase)=flights \(.data.feed.count // 0), made \(.data.feed.at // "never"), feed heard \(.data.feed.heardAt // "never")"' "$RUNNER_TEMP/body" 2>/dev/null || echo "timetable_${a,,}=unreadable")"
           done
+          # How well the two sources of aircraft agree today, in totals; told, not required.
+          admin="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview operator v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$admin"
+          curl -s -o "$RUNNER_TEMP/body" --max-time 30 -H "X-AirTrack-Preview: $key" -H "Authorization: Bearer $admin" "$SITE_URL/api/v1/admin/sky-check" || true
+          jq -r 'def share: if .due > 0 then "\(.found)/\(.due) (\(.found * 100 / .due | floor)%), listed \(.listed)" else "none due" end;
+            def sum: if . then "\(.landings)+\(.takeoffs)" else "-" end;
+            .data.airports[] | (.days | to_entries | sort_by(.key) | last) as $d | "sky_\(.airport | ascii_downcase)=\(.shown), day \(.feed | sum) / \(.inferred | sum)" +
+            if $d then ", \($d.key) rounds \($d.value.rounds), pax \($d.value.passenger | share), cargo \($d.value.cargo | share), extra \($d.value.extra), apart \($d.value.near)/\($d.value.close)/\($d.value.far), way \($d.value.sameWay)/\($d.value.otherWay) none \($d.value.noWay)" else ", not compared yet" end' \
+            "$RUNNER_TEMP/body" 2>/dev/null | tee -a "$GITHUB_STEP_SUMMARY" || say 'sky=unreadable'
           if [[ "${DEPLOYED:-no}" == yes ]]; then
             v=''
             for i in 1 2 3 4 5 6; do code /api/v1/airports/LAX/health > /dev/null; v="$(jq -r '.data.version // empty' "$RUNNER_TEMP/body" 2>/dev/null)"; [[ "$v" == "$SOURCE_SHA" ]] && break; sleep 10; done
@@ -2317,7 +2326,7 @@ jobs:
         echo "swim_counts=$(echo "${l%% kinds=*}" | tr "=" ":")";
         echo "swim_kinds=$(echo "${l#* kinds=}" | tr "={}" ":()" | cut -c1-80)"; done;
         $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^replay_[a-z_]+=" | tail -4;
-        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -30;
+        $D logs --tail 800 airtrack-feed 2>&1 | grep -E "^(feed|board|today)_[a-z_]+=" | tail -36;
         echo "swim_disk_mb=$($D exec airtrack-feed du -sm /data/swim 2>/dev/null | cut -f1)";
         fi
     steps:
