@@ -2,18 +2,19 @@
 # Merged from: paobuwan-ios.yml, paobuwan-worker.yml.
 name: Paobuwan
 
-run-name: "${{ inputs.task == 'ios' && format('Paobuwan iOS · {0} · {1}{2}{3}', (inputs.mode == 'default' && 'verify' || inputs.mode) || 'verify', inputs.ref || 'main', inputs.version && format(' · v{0}', inputs.version) || '', inputs.build_number && format(' · build {0}', inputs.build_number) || '') || inputs.task == 'worker' && format('Paobuwan Worker · {0} · {1}', (inputs.mode == 'default' && 'dry-run' || inputs.mode) || 'dry-run', inputs.ref || 'main') || 'Paobuwan' }}"
+run-name: "${{ inputs.task == 'ios' && format('Paobuwan iOS · {0} · {1}{2}{3}', (inputs.mode == 'default' && 'verify' || inputs.mode) || 'verify', inputs.ref || 'main', inputs.version && format(' · v{0}', inputs.version) || '', inputs.build_number && format(' · build {0}', inputs.build_number) || '') || inputs.task == 'worker' && format('Paobuwan Worker · {0} · {1}', (inputs.mode == 'default' && 'dry-run' || inputs.mode) || 'dry-run', inputs.ref || 'main') || inputs.task == 'checks' && format('Paobuwan checks · {0}', inputs.ref || 'main') || 'Paobuwan' }}"
 
 on:
   workflow_dispatch:
     inputs:
       task:
-        description: What to run
+        description: "What to run (checks = lint, typecheck, Jest for the app on Linux; mode is ignored)"
         required: true
         type: choice
         options:
           - ios
           - worker
+          - checks
       mode:
         description: "ios: verify = simulator build + Maestro smoke (no signing); archive = signed IPA + altool validate (IPA is not kept); testflight = archive + upload to TestFlight | worker: dry-run = validate only; deploy = validate, wait for production approval, migrate, deploy, health check (default = ios verify, worker dry-run)"
         required: false
@@ -45,7 +46,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: "${{ inputs.task == 'ios' && format('paobuwan-ios-{0}-{1}', inputs.ref || 'main', (inputs.mode == 'default' && 'verify' || inputs.mode) || 'verify') || inputs.task == 'worker' && 'paobuwan-worker-production' || github.run_id }}"
+  group: "${{ inputs.task == 'ios' && format('paobuwan-ios-{0}-{1}', inputs.ref || 'main', (inputs.mode == 'default' && 'verify' || inputs.mode) || 'verify') || inputs.task == 'worker' && 'paobuwan-worker-production' || inputs.task == 'checks' && format('paobuwan-checks-{0}', inputs.ref || 'main') || github.run_id }}"
   cancel-in-progress: false
 
 jobs:
@@ -2371,4 +2372,204 @@ jobs:
             echo "- Result of this job: \`${{ job.status }}\`"
             echo '- Application secret values copied to public GitHub: **No**'
             echo '- Public credentials used: `TARGET_REPO_PAT`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # ============================================================================
+  # task: checks   (lint, typecheck, Jest for the app; Linux; no signing, no deploy)
+  # ============================================================================
+  # Moves the app's routine checks off the development machine (T-205).
+  #
+  # Public repo, public logs: the tools' own output is written to files on the
+  # runner and is never printed, because it quotes private source. The log shows
+  # only counts, the paths of files with errors (with line and rule or error
+  # code), and the names of failed tests. To read a failure in full, rerun that
+  # one file on a development machine.
+  #
+  # The three checks all run even when an earlier one fails; the job fails if any did.
+  # No secret other than TARGET_REPO_PAT (read access to the private source) is used.
+  checks:
+    if: "${{ inputs.task == 'checks' }}"
+    permissions: { contents: read }
+    name: Lint, typecheck, Jest
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      PRIVATE_SOURCE_REPOSITORY: "readori/paobuwan"
+      PRIVATE_SOURCE_PATH: "source"
+      SOURCE_REF: ${{ inputs.ref || 'main' }}
+
+    steps:
+      - name: Validate request and credentials
+        shell: bash
+        env:
+          TARGET_REPO_PAT: ${{ secrets.TARGET_REPO_PAT }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SOURCE_REF" && "$SOURCE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || {
+            echo '::error::ref must be a non-empty branch, tag, or SHA (letters, digits, . _ / - only).'
+            exit 64
+          }
+          [[ -n "${TARGET_REPO_PAT:-}" ]] || {
+            echo '::error::Missing public CI credentials: TARGET_REPO_PAT'
+            exit 78
+          }
+          echo "Private source ref: $SOURCE_REF"
+
+      - name: Checkout private source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/paobuwan
+          ref: ${{ env.SOURCE_REF }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: ${{ env.PRIVATE_SOURCE_PATH }}
+          fetch-depth: 1
+          persist-credentials: false
+          clean: true
+
+      - name: Record source commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          SOURCE_COMMIT="$(git -C "$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH" rev-parse HEAD)"
+          echo "SOURCE_COMMIT=$SOURCE_COMMIT" >> "$GITHUB_ENV"
+          echo "Private source commit: ${SOURCE_COMMIT:0:8}"
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ${{ env.PRIVATE_SOURCE_PATH }}/package-lock.json
+
+      - name: Install npm dependencies
+        id: install
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          npm --version
+          npm ci --no-audit --no-fund --loglevel=error
+
+      - name: Lint (ESLint)
+        id: lint
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/eslint.json"
+          rm -f "$OUT"
+          npx eslint . -f json -o "$OUT" > /dev/null 2>&1
+          CODE=$?
+          OUT="$OUT" CODE="$CODE" node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const code = Number(process.env.CODE);
+            let results;
+            try {
+              results = JSON.parse(fs.readFileSync(process.env.OUT, "utf8"));
+            } catch {
+              console.log("::error::ESLint did not produce a report (exit code " + code + "). Its output is not printed here; rerun on a development machine.");
+              process.exit(code || 1);
+            }
+            let errors = 0;
+            let warnings = 0;
+            const lines = [];
+            for (const r of results) {
+              errors += r.errorCount;
+              warnings += r.warningCount;
+              const rel = path.relative(process.cwd(), r.filePath).split(path.sep).join("/");
+              for (const m of r.messages) {
+                if (m.severity === 2) lines.push(rel + ":" + m.line + ":" + m.column + " " + (m.ruleId || "parse-error"));
+              }
+            }
+            console.log("ESLint: " + errors + " errors, " + warnings + " warnings, " + results.length + " files");
+            for (const l of lines.slice(0, 200)) console.log("  " + l);
+            if (lines.length > 200) console.log("  ... " + (lines.length - 200) + " more");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "- ESLint: " + errors + " errors, " + warnings + " warnings\n");
+            process.exit(errors > 0 ? 1 : code);
+          '
+
+      - name: Typecheck (tsc --noEmit)
+        id: typecheck
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/tsc.txt"
+          npx tsc --noEmit --pretty false > "$OUT" 2>&1
+          CODE=$?
+          OUT="$OUT" CODE="$CODE" node -e '
+            const fs = require("fs");
+            const code = Number(process.env.CODE);
+            const text = fs.readFileSync(process.env.OUT, "utf8");
+            const hits = [];
+            for (const line of text.split("\n")) {
+              const m = /^(.+?\(\d+,\d+\)): error (TS\d+):/.exec(line);
+              if (m) hits.push(m[1] + " " + m[2]);
+            }
+            console.log("tsc: exit code " + code + ", " + hits.length + " errors");
+            for (const l of hits.slice(0, 200)) console.log("  " + l);
+            if (hits.length > 200) console.log("  ... " + (hits.length - 200) + " more");
+            if (code !== 0 && hits.length === 0) console.log("::error::tsc failed without a file-level error. Its output is not printed here; rerun on a development machine.");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "- tsc: exit code " + code + ", " + hits.length + " errors\n");
+            process.exit(code);
+          '
+
+      - name: Tests (Jest, full run)
+        id: jest
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        shell: bash
+        run: |
+          set -uo pipefail
+          OUT="$RUNNER_TEMP/jest.json"
+          rm -f "$OUT"
+          npx jest --ci --json --outputFile="$OUT" > /dev/null 2>&1
+          CODE=$?
+          OUT="$OUT" CODE="$CODE" node -e '
+            const fs = require("fs");
+            const path = require("path");
+            const code = Number(process.env.CODE);
+            let r;
+            try {
+              r = JSON.parse(fs.readFileSync(process.env.OUT, "utf8"));
+            } catch {
+              console.log("::error::Jest did not produce a report (exit code " + code + "). Its output is not printed here; rerun on a development machine.");
+              process.exit(code || 1);
+            }
+            const suites = "Test Suites: " + r.numFailedTestSuites + " failed, " + r.numPendingTestSuites + " skipped, " + r.numPassedTestSuites + " passed, " + r.numTotalTestSuites + " total";
+            const tests = "Tests: " + r.numFailedTests + " failed, " + r.numPendingTests + " skipped, " + r.numPassedTests + " passed, " + r.numTotalTests + " total";
+            console.log(suites);
+            console.log(tests);
+            let shown = 0;
+            for (const t of r.testResults) {
+              if (t.status !== "failed") continue;
+              const rel = path.relative(process.cwd(), t.name).split(path.sep).join("/");
+              const failed = t.assertionResults.filter((a) => a.status === "failed");
+              console.log("FAIL " + rel + (failed.length === 0 ? " (suite did not run)" : ""));
+              for (const a of failed) {
+                if (shown < 300) console.log("  x " + a.fullName);
+                shown += 1;
+              }
+            }
+            if (shown > 300) console.log("  ... " + (shown - 300) + " more failed tests");
+            fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, "- " + suites + "\n- " + tests + "\n");
+            process.exit(r.success ? code : code || 1);
+          '
+
+      - name: Checks summary
+        if: ${{ always() }}
+        shell: bash
+        run: |
+          {
+            echo
+            echo '## Paobuwan checks'
+            echo
+            echo "- Source: \`${PRIVATE_SOURCE_REPOSITORY}\` @ \`${SOURCE_COMMIT:0:8}\`"
+            echo "- Lint: \`${{ steps.lint.outcome }}\`, typecheck: \`${{ steps.typecheck.outcome }}\`, Jest: \`${{ steps.jest.outcome }}\`"
+            echo '- Tool output printed to this public log: **counts, file paths and test names only**'
           } >> "$GITHUB_STEP_SUMMARY"
