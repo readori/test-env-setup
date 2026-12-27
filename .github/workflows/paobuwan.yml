@@ -2458,6 +2458,8 @@ jobs:
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
         shell: bash
         run: |
+          # GitHub starts bash with -e: turn it off, or a failing tool ends the step before its result is summarized.
+          set +e
           set -uo pipefail
           OUT="$RUNNER_TEMP/eslint.json"
           rm -f "$OUT"
@@ -2498,6 +2500,8 @@ jobs:
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
         shell: bash
         run: |
+          # GitHub starts bash with -e: turn it off, or a failing tool ends the step before its result is summarized.
+          set +e
           set -uo pipefail
           OUT="$RUNNER_TEMP/tsc.txt"
           npx tsc --noEmit --pretty false > "$OUT" 2>&1
@@ -2525,6 +2529,8 @@ jobs:
         working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
         shell: bash
         run: |
+          # GitHub starts bash with -e: turn it off, or a failing tool ends the step before its result is summarized.
+          set +e
           set -uo pipefail
           OUT="$RUNNER_TEMP/jest.json"
           rm -f "$OUT"
