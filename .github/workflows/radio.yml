@@ -95,7 +95,7 @@ on:
         type: boolean
         default: false
       service:
-        description: "[cloudflare] api (API Worker + catalog snapshot) | web (static site) | ingest (catalog ingest Worker, staging only)"
+        description: "[cloudflare] api (API Worker + catalog snapshot) | web (static site) | ingest (catalog ingest Worker, staging only) | admin (read-only admin Worker, production only: dry-run, deploy, rollback)"
         required: false
         type: choice
         default: api
@@ -103,6 +103,7 @@ on:
           - api
           - web
           - ingest
+          - admin
       target:
         description: "[cloudflare] staging | production (production writes wait for radio-production approval; ingest is staging only)"
         required: false
@@ -2948,6 +2949,7 @@ jobs:
   #   api    : dry-run | d1-check | provision | deploy | snapshot | all | rollback | secrets; staging or production
   #   web    : dry-run | deploy | rollback; staging or production
   #   ingest : dry-run | deploy | status; staging only
+  #   admin  : dry-run | deploy | rollback; production only
   # Every job runs only for its service. Every production write job names the `radio-production`
   # environment literally, so nothing in it runs before the product owner approves.
   #
@@ -3083,7 +3085,8 @@ jobs:
           fi
           echo "request OK: mode=$MODE target=$TARGET_ENV first_rollout=$FIRST_ROLLOUT"
 
-      - name: Production gate exists (radio-production has required reviewers)
+      - &api_gate_step
+        name: Production gate exists (radio-production has required reviewers)
         if: inputs.target == 'production'
         shell: bash
         env:
@@ -3105,7 +3108,8 @@ jobs:
           ' "$body"
           echo '- production gate: `radio-production` has required reviewers' >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Checkout private source
+      - &api_checkout_step
+        name: Checkout private source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/Radio
@@ -3116,7 +3120,8 @@ jobs:
           persist-credentials: false
           clean: true
 
-      - name: Pin the source commit
+      - &api_pin_step
+        name: Pin the source commit
         id: source
         shell: bash
         working-directory: source
@@ -3453,7 +3458,8 @@ jobs:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       SOURCE_COMMIT: ${{ needs.cloudflare-api_validate.outputs.source_commit }}
     steps: &api_write_steps
-      - name: Checkout the validated commit
+      - &api_checkout_pinned_step
+        name: Checkout the validated commit
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/Radio
@@ -3464,7 +3470,8 @@ jobs:
           persist-credentials: false
           clean: true
 
-      - name: Confirm the commit
+      - &api_confirm_step
+        name: Confirm the commit
         shell: bash
         working-directory: source
         run: |
@@ -4290,6 +4297,188 @@ jobs:
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
       SOURCE_COMMIT: ${{ needs.cloudflare-web_validate.outputs.source_commit }}
     steps: *web_write_steps
+
+  # ================= service admin =================
+  # Read-only admin Worker (workers/admin) behind Cloudflare Access. It has no database of its own:
+  # scripts/provision.mjs looks the production D1 and R2 up by name and creates nothing. The deploy
+  # stops while ACCESS_AUD is empty in the config of the ref.
+  cloudflare-admin_validate:
+    env:
+      SOURCE_REF: "${{ (inputs.ref || 'main') }}"
+      MODE: "${{ (inputs.mode == 'default' && 'dry-run' || inputs.mode) }}"
+      WRANGLER_SEND_METRICS: "false"
+      TURBO_TELEMETRY_DISABLED: "1"
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    name: Admin · Validate (${{ (inputs.mode == 'default' && 'dry-run' || inputs.mode) }})
+    if: "${{ inputs.task == 'cloudflare' && inputs.service == 'admin' && contains(fromJSON('[\"dry-run\",\"deploy\",\"rollback\"]'), (inputs.mode == 'default' && 'dry-run' || inputs.mode)) }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      source_commit: ${{ steps.source.outputs.commit }}
+    steps:
+      - name: Validate request
+        shell: bash
+        env:
+          TARGET_ENV: ${{ inputs.target }}
+          CREATE: ${{ inputs.create }}
+          FIRST_ROLLOUT: ${{ inputs.first_rollout }}
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE_REF" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo '::error::ref must be a branch, tag or SHA (no leading -)'; exit 64; }
+          [[ "$TARGET_ENV" == production ]] || { echo '::error::service admin is production only'; exit 64; }
+          [[ -z "$CREATE" && "$FIRST_ROLLOUT" != true ]] || { echo '::error::create and first_rollout are not for service admin'; exit 64; }
+          echo "request OK: mode=$MODE"
+
+      - *api_gate_step
+      - *api_checkout_step
+      - *api_pin_step
+      - *api_node_step
+
+      - &admin_install_step
+        name: Install dependencies and build packages/core (no credentials in this step)
+        shell: bash
+        working-directory: source
+        run: |
+          set -euo pipefail
+          [[ -f workers/admin/wrangler.jsonc ]] || { echo '::error::workers/admin is missing at this ref'; exit 66; }
+          corepack enable
+          pnpm install --frozen-lockfile --reporter=silent
+          pnpm --filter ./packages/core build
+
+      - name: Bundle (wrangler dry-run, no credentials)
+        shell: bash
+        working-directory: source/workers/admin
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          if ! pnpm exec wrangler deploy --dry-run --outdir "$RUNNER_TEMP/bundle" --env production > "$log" 2>&1; then
+            echo 'dry-run failed; error codes only (private source lines are never printed):'
+            { grep -oE 'TS[0-9]{4,5}|\[ERROR\]|ERR_[A-Z_]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20
+            exit 1
+          fi
+          echo "dry-run bundle OK ($(du -sk "$RUNNER_TEMP/bundle" | cut -f1) KiB)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ "$(node scripts/provision.mjs --plan | wc -l)" == 2 ]] || { echo '::error::expected exactly one D1 and one R2 bucket'; exit 1; }
+
+  cloudflare-admin_deploy_production:
+    permissions: { contents: read }
+    name: Admin · Write (${{ (inputs.mode == 'default' && 'dry-run' || inputs.mode) }}, production, approved)
+    needs: cloudflare-admin_validate
+    if: "${{ inputs.task == 'cloudflare' && inputs.service == 'admin' && inputs.target == 'production' && (inputs.mode == 'deploy' || inputs.mode == 'rollback') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Literal name: the job does not start until a required reviewer approves (validate checked
+    # the rule exists). Never the unprotected `production` environment.
+    environment: radio-production
+    env:
+      SOURCE_REF: "${{ (inputs.ref || 'main') }}"
+      MODE: "${{ (inputs.mode == 'default' && 'dry-run' || inputs.mode) }}"
+      WRANGLER_SEND_METRICS: "false"
+      TURBO_TELEMETRY_DISABLED: "1"
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+      SOURCE_COMMIT: ${{ needs.cloudflare-admin_validate.outputs.source_commit }}
+    steps:
+      - *api_checkout_pinned_step
+      - *api_confirm_step
+      - *api_node_step
+      - *admin_install_step
+
+      - name: Read the custom domain from the config and check its owner (not printed)
+        shell: bash
+        working-directory: source/workers/admin
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$CF_ACCOUNT"
+          field() { node -e 'const c=JSON.parse(require("fs").readFileSync("wrangler.jsonc","utf8")).env.production;process.stdout.write(String(process.argv[1]==="domain"?c.routes[0].pattern:c.vars.ACCESS_TEAM))' "$1"; }
+          domain="$(field domain)"; team="$(field team)"
+          [[ "$domain" =~ ^[a-z0-9][a-z0-9.-]+[a-z0-9]$ && "$team" =~ ^[a-z0-9-]+\.cloudflareaccess\.com$ ]] || { echo '::error::no valid domain or Access team in the config'; exit 1; }
+          echo "::add-mask::$domain"; echo "::add-mask::$team"
+          { echo "ADMIN_DOMAIN=$domain"; echo "ACCESS_TEAM=$team"; } >> "$GITHUB_ENV"
+          body="$(mktemp)"
+          code="$(curl -sS -o "$body" -w '%{http_code}' -H "Authorization: Bearer $CF_TOKEN" \
+            "https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT/workers/domains?hostname=$domain" || echo 000)"
+          [[ "$code" == 200 ]] || { echo "::error::cannot list Workers custom domains (HTTP $code)"; exit 1; }
+          owner="$(node -e '
+            const j = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            const hits = (j.result ?? []).filter((d) => d.hostname === process.argv[2]);
+            console.log(hits.length === 0 ? "none" : hits.every((d) => d.service === "hourwave-admin-production") ? "this" : "other");
+          ' "$body" "$domain")"
+          [[ "$owner" != other ]] || { echo '::error::the admin domain belongs to another Worker'; exit 1; }
+          echo "admin custom domain: owner=$owner"
+
+      - name: Look up the resources (find-only)
+        if: inputs.mode == 'deploy'
+        shell: bash
+        working-directory: source/workers/admin
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          # Find-only; refuses an empty ACCESS_AUD.
+          node scripts/provision.mjs > /dev/null
+          echo 'production D1 and R2 found by name; ACCESS_AUD is set'
+
+      - name: Deploy the admin Worker
+        id: deploy
+        if: inputs.mode == 'deploy'
+        shell: bash
+        working-directory: source/workers/admin
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          redact() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32,}/<id>/g; s#https?://[^ ]+#<url>#g'; }
+          if ! pnpm exec wrangler deploy --config wrangler.generated.json --env production > "$log" 2>&1; then
+            echo 'deploy failed; error codes only:'
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20
+            echo 'Cloudflare API messages:'
+            { grep -E '\[code: [0-9]+\]' "$log" || true; } | redact | cut -c1-240 | sort -u | head -5
+            exit 1
+          fi
+          { grep -E 'Uploaded|Deployed|Current Version' "$log" || true; } | redact
+          echo '- deploy admin Worker (production): OK' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Without a login nothing is readable
+        if: inputs.mode == 'deploy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every path must send a visitor to the Access login. The new domain may need a moment.
+          for path in / /api/summary /app.js; do
+            answer=''
+            for _ in $(seq 1 15); do
+              answer="$(curl -sS -m 15 -o /dev/null -w '%{http_code} %{redirect_url}' "https://$ADMIN_DOMAIN$path" 2>/dev/null || echo 000)"
+              [[ "$answer" == "302 https://$ACCESS_TEAM/"* ]] && break
+              [[ "$answer" == 200* ]] && break
+              sleep 8
+            done
+            [[ "$answer" == "302 https://$ACCESS_TEAM/"* ]] || { echo "::error::$path without a login answered HTTP ${answer%% *}, not the Access login"; exit 1; }
+          done
+          echo '- without a login every path goes to the Access login: OK' | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Roll back the admin Worker (mode rollback)
+        if: inputs.mode == 'rollback'
+        shell: bash
+        working-directory: source/workers/admin
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -uo pipefail
+          redact() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32,}/<id>/g; s#https?://[^ ]+#<url>#g'; }
+          log="$(mktemp)"
+          pnpm exec wrangler rollback --env production --message "Rollback from public CI (radio.yml admin)" > "$log" 2>&1
+          status=$?
+          { grep -E 'rolled back|Rolled back|Worker Version|SUCCESS|\[ERROR\]|code: [0-9]+' "$log" || true; } | redact | cut -c1-200 | head -10
+          [[ "$status" -eq 0 ]] || { echo '::error::admin Worker rollback failed; roll back from the Cloudflare Deployments page.'; exit "$status"; }
 
   # ================= service ingest =================
   cloudflare-ingest:
