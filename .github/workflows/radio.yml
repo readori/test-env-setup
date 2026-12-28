@@ -721,7 +721,7 @@ jobs:
     permissions: { contents: read }
     name: Build Radio iOS
     runs-on: macos-26
-    timeout-minutes: 90
+    timeout-minutes: 150
 
     env:
       PRIVATE_SOURCE_REPOSITORY: "readori/Radio"
@@ -2073,7 +2073,7 @@ jobs:
       - name: Store screenshots (simulator)
         if: ${{ env.MODE == 'verify' && inputs.smoke == 'screenshots' }}
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 70
         run: |
           set -euo pipefail
           SCRIPT="$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH/$MOBILE_APP_DIR/store-shots/capture.sh"
@@ -2100,11 +2100,13 @@ jobs:
           status=$?
           set -e
           xcrun simctl shutdown "$UDID" > /dev/null 2>&1 || true
-          (( status == 0 )) || exit "$status"
+          # capture.sh leaves only complete locales, so those can be uploaded even when another failed
+          # (the step, and the run, still fail).
           echo "STORE_SHOTS_DIR=$OUT" >> "$GITHUB_ENV"
+          (( status == 0 )) || exit "$status"
 
       - name: Upload store screenshots to App Store Connect
-        if: ${{ env.MODE == 'verify' && inputs.smoke == 'screenshots' && inputs.upload_screenshots }}
+        if: ${{ !cancelled() && env.STORE_SHOTS_DIR != '' && env.MODE == 'verify' && inputs.smoke == 'screenshots' && inputs.upload_screenshots }}
         shell: bash
         timeout-minutes: 20
         env:
@@ -2178,9 +2180,9 @@ jobs:
           const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
           // Local files: <dir>/<locale>/*.png
-          // Locale folders only (en-US, zh-Hans); capture.sh also leaves raw/ and logs/ there.
+          // Locale folders only (en-US, zh-Hans, ja, ko); capture.sh also leaves raw/ and logs/ there.
           const locales = readdirSync(dir)
-            .filter((d) => /^[a-z]{2,3}-[A-Za-z]{2,4}$/.test(d) && statSync(join(dir, d)).isDirectory())
+            .filter((d) => /^(?:ja|ko|[a-z]{2,3}-[A-Za-z]{2,4})$/.test(d) && statSync(join(dir, d)).isDirectory())
             .sort();
           if (locales.length === 0) die('no locale folders');
           const plan = locales.map((locale) => {
