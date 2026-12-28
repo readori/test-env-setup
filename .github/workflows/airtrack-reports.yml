@@ -12,6 +12,10 @@ on:
         description: "Decisions, by commas: 1:accepted,2:rejected. Empty = read only."
         required: false
         type: string
+      note:
+        description: "Why, for the owner's panel; a note that is there already stays. No quotes."
+        required: false
+        type: string
 permissions: {}
 concurrency: { group: airtrack-reports, cancel-in-progress: false }
 jobs:
@@ -24,6 +28,7 @@ jobs:
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
       KEY: ${{ inputs.key }}
       DECIDE: ${{ inputs.decide }}
+      NOTE: ${{ inputs.note }}
     steps:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -38,8 +43,9 @@ jobs:
           q() { npx --no-install wrangler d1 execute airtrack --remote --json --command "$1" > "$2" 2> q.log || { grep -oE 'code: [0-9]+|SQLITE_[A-Z_]+' q.log | sort -u; echo '::error::query failed'; exit 1; }; }
           if [[ -n "$DECIDE" ]]; then
             [[ "$DECIDE" =~ ^[0-9]+:(accepted|rejected)(,[0-9]+:(accepted|rejected))*$ ]] || { echo '::error::decide is not id:accepted,id:rejected'; exit 64; }
+            [[ "$NOTE" != *[\'\"\\\;]* && ${#NOTE} -le 200 ]] || { echo '::error::no quotes in the note'; exit 64; }
             for d in ${DECIDE//,/ }; do
-              q "UPDATE camera_reports SET status='${d#*:}', decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=${d%%:*}" w.json
+              q "UPDATE camera_reports SET status='${d#*:}', decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), decision_note=COALESCE(decision_note, NULLIF('$NOTE','')) WHERE id=${d%%:*}" w.json
               echo "report ${d%%:*}: ${d#*:}, rows $(jq -r '.[0].meta.changes' w.json)"
             done
           fi
