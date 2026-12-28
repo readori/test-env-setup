@@ -4310,7 +4310,7 @@ jobs:
       TURBO_TELEMETRY_DISABLED: "1"
       COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
     name: Admin · Validate (${{ (inputs.mode == 'default' && 'dry-run' || inputs.mode) }})
-    if: "${{ inputs.task == 'cloudflare' && inputs.service == 'admin' && contains(fromJSON('[\"dry-run\",\"deploy\",\"rollback\"]'), (inputs.mode == 'default' && 'dry-run' || inputs.mode)) }}"
+    if: "${{ inputs.task == 'cloudflare' && inputs.service == 'admin' && contains(fromJSON('[\"dry-run\",\"d1-check\",\"provision\",\"deploy\",\"snapshot\",\"all\",\"rollback\",\"secrets\",\"status\"]'), (inputs.mode == 'default' && 'dry-run' || inputs.mode)) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -4328,6 +4328,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$SOURCE_REF" =~ ^[A-Za-z0-9._][A-Za-z0-9._/-]*$ ]] || { echo '::error::ref must be a branch, tag or SHA (no leading -)'; exit 64; }
+          case "$MODE" in dry-run|deploy|rollback) ;; *) echo "::error::Unsupported mode for service admin: $MODE"; exit 64 ;; esac
           [[ "$TARGET_ENV" == production ]] || { echo '::error::service admin is production only'; exit 64; }
           [[ -z "$CREATE" && "$FIRST_ROLLOUT" != true ]] || { echo '::error::create and first_rollout are not for service admin'; exit 64; }
           echo "request OK: mode=$MODE"
@@ -4475,8 +4476,7 @@ jobs:
           set -uo pipefail
           redact() { sed -E 's/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/<id>/g; s/[0-9a-fA-F]{32,}/<id>/g; s#https?://[^ ]+#<url>#g'; }
           log="$(mktemp)"
-          pnpm exec wrangler rollback --env production --message "Rollback from public CI (radio.yml admin)" > "$log" 2>&1
-          status=$?
+          pnpm exec wrangler rollback --env production --message "Rollback from public CI (radio.yml admin)" > "$log" 2>&1 && status=0 || status=$?
           { grep -E 'rolled back|Rolled back|Worker Version|SUCCESS|\[ERROR\]|code: [0-9]+' "$log" || true; } | redact | cut -c1-200 | head -10
           [[ "$status" -eq 0 ]] || { echo '::error::admin Worker rollback failed; roll back from the Cloudflare Deployments page.'; exit "$status"; }
 
