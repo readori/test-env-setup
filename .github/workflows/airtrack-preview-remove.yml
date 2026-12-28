@@ -45,7 +45,7 @@ jobs:
             q "$MAIN" "SELECT count(*) AS n FROM $t"; echo "$t: preview $a, main $(jq '.[0].results[0].n' q.json)"
           done
           for d in "$OLD" "$MAIN"; do
-            q "$d" "SELECT airport, count(*) AS n, min(date) AS a, max(date) AS b FROM airport_daily_stats GROUP BY airport" || true
+            q "$d" "SELECT airport, count(*) AS n, min(local_date) AS a, max(local_date) AS b FROM airport_daily_stats GROUP BY airport"
             echo "days in $d: $(jq -c '[.[0].results[]|[.airport,.n,.a,.b]]' q.json)"
           done
           [[ "$MODE" == remove ]] || exit 0
