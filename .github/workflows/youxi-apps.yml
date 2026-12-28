@@ -967,10 +967,20 @@ jobs:
           echo "youxi_tags=$($D image ls youxi-rooms -q | wc -l)"
           echo "disk_free_gb=$(free_gb)"
           if [ "$ACT" = clean ]; then
+            # A failed build leaves its stopped step container behind: remove it only if it is stopped, has no mounts,
+            # holds an untagged youxi image and its command is our own build step.
+            boxes=0
+            for c in $($D ps -aq --filter status=exited); do
+              x="$($D inspect -f '{{.Image}} {{len .Mounts}} {{json .Config.Cmd}}' "$c")"; read -r im mo cmd <<<"$x"
+              case " $usedids " in *" $im "*) ;; *) continue ;; esac
+              if [ "$mo" = 0 ] && grep -qE 'node server/build[.]mjs' <<<"$cmd"; then $D rm "$c" >/dev/null 2>&1 && boxes=$((boxes+1)); fi
+            done
+            echo "removed_failed_build_containers=$boxes"
+            [ $boxes -gt 0 ] && scan
             gone=0; kept=0
             for i in "${mine[@]}"; do if $D rmi "$i" >/dev/null 2>&1; then gone=$((gone+1)); else kept=$((kept+1)); fi; done
             echo "removed=$gone"; echo "refused=$kept"
-            scan; echo "after_youxi=${#mine[@]}"; echo "after_not_youxi=$other"; echo "after_with_layers=$(layers)"; echo "after_disk_free_gb=$(free_gb)"
+            scan; echo "after_youxi=${#mine[@]}"; echo "after_youxi_in_use=$used"; echo "after_not_youxi=$other"; echo "after_with_layers=$(layers)"; echo "after_disk_free_gb=$(free_gb)"
           fi
           REMOTE
           images() { { printf '%s\nACT=%s\n' "$PRE" "$1"; cat "$d/images.sh"; } | sshv 'bash -c "$(cat)"'; }
