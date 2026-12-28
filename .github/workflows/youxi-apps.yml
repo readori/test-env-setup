@@ -2,7 +2,7 @@
 # Merged from: youxi-accounts.yml, youxi-ios.yml, youxi-rooms.yml.
 name: youxi apps
 
-run-name: "${{ inputs.task == 'accounts' && format('youxi accounts · {0} · {1}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.ref) || inputs.task == 'ios' && format('youxi iOS · {0} · {1}{2}', (inputs.mode == 'default' && 'verify' || inputs.mode), (inputs.ref || 'main'), inputs.build_number && format(' · build {0}', inputs.build_number) || '') || inputs.task == 'rooms' && format('youxi rooms · {0} · {1}', (inputs.mode == 'default' && 'deploy' || inputs.mode), (inputs.ref || 'main')) || 'youxi apps' }}"
+run-name: "${{ inputs.task == 'accounts' && format('youxi accounts · {0} · {1}', (inputs.mode == 'default' && 'verify' || inputs.mode), inputs.ref) || inputs.task == 'ios' && format('youxi iOS · {0} · {1}{2}', (inputs.mode == 'default' && 'verify' || inputs.mode), (inputs.ref || 'main'), inputs.build_number && format(' · build {0}', inputs.build_number) || '') || inputs.task == 'rooms' && format('youxi rooms · {0} · {1}', (inputs.mode == 'default' && 'deploy' || inputs.mode), (inputs.ref || 'main')) || inputs.task == 'admin' && format('youxi admin · {0} · {1}', (inputs.mode == 'default' && 'status' || inputs.mode), (inputs.ref || '-')) || 'youxi apps' }}"
 
 on:
   workflow_dispatch:
@@ -15,8 +15,9 @@ on:
           - accounts
           - ios
           - rooms
+          - admin
       mode:
-        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers; images = count leftover images (read-only); clean = remove leftover youxi images (default = accounts verify, ios verify, rooms deploy)"
+        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers; images = count leftover images (read-only); clean = remove leftover youxi images | admin: status = read-only check of the sign-in in front of the admin panel (default = accounts verify, ios verify, rooms deploy, admin status)"
         required: false
         type: choice
         options:
@@ -54,13 +55,13 @@ on:
 permissions: {}
 
 concurrency:
-  group: "${{ inputs.task == 'accounts' && 'youxi-accounts' || inputs.task == 'ios' && format('youxi-ios-{0}', (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.task == 'rooms' && 'youxi-rooms' || github.run_id }}"
+  group: "${{ inputs.task == 'accounts' && 'youxi-accounts' || inputs.task == 'ios' && format('youxi-ios-{0}', (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.task == 'rooms' && 'youxi-rooms' || inputs.task == 'admin' && 'youxi-admin' || github.run_id }}"
   cancel-in-progress: false
 
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) }}"
+    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) || (inputs.task == 'admin' && !contains(fromJSON('[\"status\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -1086,3 +1087,38 @@ jobs:
           done
           echo "public_healthz=$code" | tee -a "$GITHUB_STEP_SUMMARY"
           [[ "$code" == 200 ]]
+
+  # ============================================================================
+  # task: admin
+  # ============================================================================
+  # The operator's admin panel of the game, behind the same Cloudflare Access sign-in as ai.readori.com.
+  #   status : read-only. Can the deploy token read Access applications, and what kind of rules does the
+  #            reference application use? Prints yes/no, counts and rule types only - never e-mails, names or ids.
+  admin:
+    if: "${{ inputs.task == 'admin' && contains(fromJSON('[\"status\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)) }}"
+    name: youxi admin (${{ (inputs.mode == 'default' && 'status' || inputs.mode) }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    env:
+      REFERENCE_DOMAIN: "ai.readori.com"
+      ADMIN_DOMAIN: "youxi-admin.readori.com"
+    steps:
+      - name: Read the sign-in rules (read-only)
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          f="$RUNNER_TEMP/apps.json"
+          code="$(curl -sS --max-time 30 -o "$f" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/access/apps?per_page=100")"
+          echo "read_access_apps=$code success=$(jq -r '.success' "$f") error_codes=$(jq -rc '[.errors[]?.code]' "$f")"
+          [[ "$code" == 200 ]] || exit 0
+          jq -r --arg d "$REFERENCE_DOMAIN" --arg a "$ADMIN_DOMAIN" '
+            def on($h): (.domain // "" | split("/")[0]) == $h or any(.self_hosted_domains[]?; split("/")[0] == $h);
+            ([.result[] | select(on($d))]) as $r
+            | "reference_apps=\($r|length)", "admin_app_exists=\(any(.result[]; on($a)))",
+              ($r[] | "reference type=\(.type) session=\(.session_duration) idps=\(.allowed_idps|length) auto_redirect=\(.auto_redirect_to_identity) policies=\(.policies|length)",
+                (.policies[]? | "policy decision=\(.decision) reusable=\(.reusable // false) include=\([.include[]?|keys[]]|group_by(.)|map("\(.[0])x\(length)")|join(",")) require=\([.require[]?|keys[]]|join(",")) exclude=\([.exclude[]?|keys[]]|join(","))"))' "$f"
