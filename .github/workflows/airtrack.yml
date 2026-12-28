@@ -23,13 +23,14 @@ on:
         type: string
         default: ""
       mode:
-        description: "testflight-info: show = read-only; apply = write | ios: verify = tests + simulator build + screenshots; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | deploy: all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay] | preview[-status|-shots] (default = testflight-info show, ios verify, deploy status)"
+        description: "testflight-info: show = read-only; apply = write; store = fill in the draft of the App Store page | ios: verify = tests + simulator build + screenshots; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | deploy: all | cloudflare | collector | status | stop | swimtest[-status|-compare|-stop|-sample] | feed[-status|-stop|-replay] | preview[-status|-shots] (default = testflight-info show, ios verify, deploy status)"
         required: false
         type: choice
         options:
           - default
           - show
           - apply
+          - store
           - verify
           - profile
           - testflight
@@ -114,7 +115,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'testflight-info' && (inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\"]'), (inputs.mode == 'default' && 'show' || inputs.mode)))) || (inputs.task == 'push-state' && (inputs.key == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)))) }}"
+    if: "${{ (inputs.task == 'testflight-info' && (inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\",\"store\"]'), (inputs.mode == 'default' && 'show' || inputs.mode)))) || (inputs.task == 'push-state' && (inputs.key == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\",\"preview\",\"preview-status\",\"preview-shots\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -281,10 +282,11 @@ jobs:
   # AirTrack Live: fills in the TestFlight page (test information, review contact, internal group, what to test)
   # from the private repo's apps/ios/testflight/info.json. Needs no Mac.
   #   show  : read-only.   apply : writes, then reads back.
+  #   store : fills in the draft of the App Store page (texts, categories, pictures) from apps/ios/store. Submits nothing.
   # Submits nothing for review. Public log: states and counts only; the script prints no address, name or id.
 
   testflight-info:
-    if: "${{ inputs.task == 'testflight-info' && !(inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\"]'), (inputs.mode == 'default' && 'show' || inputs.mode))) }}"
+    if: "${{ inputs.task == 'testflight-info' && !(inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\",\"store\"]'), (inputs.mode == 'default' && 'show' || inputs.mode))) }}"
     permissions: { contents: read }
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -305,7 +307,9 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
           MODE: ${{ (inputs.mode == 'default' && 'show' || inputs.mode) }}
-        run: node source/apps/ios/tools/testflight.mjs "$MODE"
+        run: |
+          if [[ "$MODE" == store ]]; then node source/apps/ios/tools/store_page.mjs
+          else node source/apps/ios/tools/testflight.mjs "$MODE"; fi
 
   # ============================================================================
   # task: push-state   (was airtrack-push-state.yml)
