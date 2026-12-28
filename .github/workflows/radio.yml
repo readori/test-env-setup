@@ -17,6 +17,7 @@ on:
           - ios
           - cloudflare
           - oracle
+          - ios-player-check
       ref:
         description: "ci: Private readori/Radio branch, tag, or SHA | android: Branch, tag or SHA of readori/Radio | ios: Private readori/Radio branch, tag, or SHA | cloudflare: Private readori/Radio branch, tag, or SHA | oracle: build-image / deploy: private readori/Radio branch, tag, or SHA (blank = ci main, android none, must be given, ios main, cloudflare main, oracle main)"
         required: false
@@ -715,6 +716,30 @@ jobs:
   #     (pnpm install / turbo build / prebuild / pod install) has run, and is removed at the end.
   # MOB-05 widgets extension (only built with input widgets=true; see the header).
   # Pinned like paobuwan-ios.yml / certificates-repo.yml. Upload itself uses Apple's altool.
+
+  ios-player-check:
+    if: "${{ inputs.task == 'ios-player-check' && inputs.ref != '' }}"
+    permissions: { contents: read }
+    name: Radio iOS player check
+    runs-on: macos-26
+    timeout-minutes: 25
+    steps:
+      - name: Checkout private Radio source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/Radio
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Player check (simulator, local test server)
+        shell: bash
+        run: |
+          set -o pipefail
+          # Output: one line per case, compiler errors without source lines.
+          bash source/modules/hourwave-player/ios-check/run.sh 2>&1 \
+            | grep -aE '^(ok  |FAIL|PLAYER CHECK)|error:' | cut -c1-600
 
   ios:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.version == '' || inputs.build_number == '') }}"
