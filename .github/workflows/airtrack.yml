@@ -2060,7 +2060,7 @@ jobs:
           aircraft="$(python3 - source/apps/worker/wrangler.jsonc <<'PY'
           import re, sys
           text = "\n".join(l for l in open(sys.argv[1]).read().split("\n") if not l.strip().startswith("//"))
-          part = text[text.index('"production": {'):text.index('"preview": {')]
+          part = text[text.index('"production": {'):]
           print("off" if re.search(r'"SKY_SOURCE":\s*"feed"', part) else "on")
           PY
           )"
