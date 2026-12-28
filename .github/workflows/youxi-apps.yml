@@ -978,7 +978,27 @@ jobs:
             echo "removed_failed_build_containers=$boxes"
             [ $boxes -gt 0 ] && scan
             gone=0; kept=0
-            for i in "${mine[@]}"; do if $D rmi "$i" >/dev/null 2>&1; then gone=$((gone+1)); else kept=$((kept+1)); fi; done
+            # Each leftover sits on its own build layers: list them from the top down, stop at the first tagged image
+            # (the base image), then remove in that order. A layer another image still needs is refused by docker.
+            declare -A seen=(); order=()
+            for i in "${mine[@]}"; do
+              while [ -n "$i" ] && [ -z "${seen[$i]:-}" ]; do
+                x="$($D image inspect -f '{{len .RepoTags}} {{.Parent}}' "$i" 2>/dev/null)" || break
+                read -r tags up <<<"$x"; [ "$tags" = 0 ] || break
+                seen[$i]=1; order+=("$i"); i="$up"
+              done
+            done
+            echo "youxi_layers_found=${#order[@]}"
+            left=("${order[@]}")
+            for pass in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+              next=(); [ ${#left[@]} -gt 0 ] || break
+              for i in "${left[@]}"; do
+                if $D rmi "$i" >/dev/null 2>&1; then gone=$((gone+1)); elif $D image inspect "$i" >/dev/null 2>&1; then next+=("$i"); else gone=$((gone+1)); fi
+              done
+              [ ${#next[@]} -lt ${#left[@]} ] || { left=("${next[@]}"); break; }
+              left=("${next[@]}")
+            done
+            kept=${#left[@]}
             echo "removed=$gone"; echo "refused=$kept"
             scan; echo "after_youxi=${#mine[@]}"; echo "after_youxi_in_use=$used"; echo "after_not_youxi=$other"; echo "after_with_layers=$(layers)"; echo "after_disk_free_gb=$(free_gb)"
           fi
