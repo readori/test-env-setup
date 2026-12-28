@@ -1,0 +1,69 @@
+name: AirTrack preview removal (one time)
+# Owner 2026-12-28: "delete the preview". check = numbers only. remove = copies what is still missing on the main server,
+# then deletes the Worker airtrack-preview and the database airtrack-preview, and nothing else. The names are fixed here.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [check, remove]
+        default: check
+permissions: {}
+concurrency: { group: airtrack-preview-remove, cancel-in-progress: false }
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      MODE: ${{ inputs.mode }}
+      OLD: airtrack-preview
+      MAIN: airtrack
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077; echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p "$RUNNER_TEMP/p"; cd "$RUNNER_TEMP/p"
+          npm init -y > /dev/null; npm install --silent --no-audit --no-fund wrangler@4 > install.log 2>&1
+          w() { npx --no-install wrangler "$@"; }
+          why() { sed -E 's/\x1b\[[0-9;]*m//g' "$1" | grep -oE 'code: [0-9]+|SQLITE_[A-Z_]+' | sort -u | head -5; }
+          acct="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID"
+          cf() { curl -sS --max-time 30 -X "$1" -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$acct/$2"; }
+          q() { w d1 execute "$1" --remote --json --command "$2" > q.json 2> q.log || { why q.log; echo '::error::query failed'; exit 1; }; }
+          # Which addresses lead to each of the two: the preview's have to be the main one's by now.
+          cf GET workers/domains > d.json; [[ "$(jq -r .success d.json)" == true ]] || { echo '::error::domains cannot be read'; exit 1; }
+          for s in "$OLD" "$MAIN"; do echo "addresses of $s: $(jq --arg s "$s" '[.result[]|select(.service==$s)]|length' d.json)"; done
+          for t in flight_outcomes camera_reports blocked_list flight_instances flight_tracks flight_events ingestion_runs airport_daily_stats; do
+            q "$OLD" "SELECT count(*) AS n FROM $t"; a="$(jq '.[0].results[0].n' q.json)"
+            q "$MAIN" "SELECT count(*) AS n FROM $t"; echo "$t: preview $a, main $(jq '.[0].results[0].n' q.json)"
+          done
+          for d in "$OLD" "$MAIN"; do
+            q "$d" "SELECT airport, count(*) AS n, min(date) AS a, max(date) AS b FROM airport_daily_stats GROUP BY airport" || true
+            echo "days in $d: $(jq -c '[.[0].results[]|[.airport,.n,.a,.b]]' q.json)"
+          done
+          [[ "$MODE" == remove ]] || exit 0
+          [[ "$(jq --arg s "$OLD" '[.result[]|select(.service==$s)]|length' d.json)" == 0 ]] || { echo '::error::An address still leads to the preview: nothing deleted.'; exit 1; }
+          for t in flight_outcomes; do
+            w d1 export "$OLD" --remote --table "$t" --no-schema --output "$t.sql" > x.log 2>&1 || { why x.log; echo '::error::export failed'; exit 1; }
+            sed -E "s/^INSERT INTO /INSERT OR IGNORE INTO /" "$t.sql" > in.sql
+            q "$MAIN" "SELECT count(*) AS n FROM $t"; a="$(jq '.[0].results[0].n' q.json)"
+            w d1 execute "$MAIN" --remote --yes --file in.sql > x.log 2>&1 || { why x.log; echo '::error::import failed, nothing deleted'; exit 1; }
+            q "$MAIN" "SELECT count(*) AS n FROM $t"; echo "$t: $(grep -c '^INSERT OR IGNORE' in.sql) looked at, main $a -> $(jq '.[0].results[0].n' q.json)"
+          done
+          cf DELETE "workers/scripts/$OLD?force=true" > x.json
+          echo "worker $OLD deleted: $(jq -r .success x.json) $(jq -r '[.errors[]?.code]|join(",")' x.json)"; [[ "$(jq -r .success x.json)" == true ]] || exit 1
+          cf GET "d1/database?name=$OLD&per_page=50" > l.json
+          id="$(jq -r --arg n "$OLD" '[.result[]|select(.name==$n)]|if length==1 then .[0].uuid else "" end' l.json)"
+          [[ -n "$id" ]] || { echo '::error::The database is not found exactly once'; exit 1; }
+          echo "::add-mask::$id"; cf DELETE "d1/database/$id" > x.json
+          echo "database $OLD deleted: $(jq -r .success x.json)"; [[ "$(jq -r .success x.json)" == true ]] || exit 1
+      - if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/p"
