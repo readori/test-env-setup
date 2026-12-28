@@ -1,0 +1,59 @@
+name: AirTrack camera reports
+# The owner asks for the drivers' reports about cameras to be checked. Reads the open ones, encrypted for the one who asked
+# (this repository is public: no place in a log), or writes down what was decided: "id:accepted" or "id:rejected".
+on:
+  workflow_dispatch:
+    inputs:
+      key:
+        description: "Public key (base64 PEM) the reports are encrypted with."
+        required: false
+        type: string
+      decide:
+        description: "Decisions, by commas: 1:accepted,2:rejected. Empty = read only."
+        required: false
+        type: string
+permissions: {}
+concurrency: { group: airtrack-reports, cancel-in-progress: false }
+jobs:
+  reports:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+      KEY: ${{ inputs.key }}
+      DECIDE: ${{ inputs.decide }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Reports
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077; echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p "$RUNNER_TEMP/r" "$RUNNER_TEMP/out"; cd "$RUNNER_TEMP/r"
+          npm init -y > /dev/null; npm install --silent --no-audit --no-fund wrangler@4 > install.log 2>&1
+          q() { npx --no-install wrangler d1 execute airtrack --remote --json --command "$1" > "$2" 2> q.log || { grep -oE 'code: [0-9]+|SQLITE_[A-Z_]+' q.log | sort -u; echo '::error::query failed'; exit 1; }; }
+          if [[ -n "$DECIDE" ]]; then
+            [[ "$DECIDE" =~ ^[0-9]+:(accepted|rejected)(,[0-9]+:(accepted|rejected))*$ ]] || { echo '::error::decide is not id:accepted,id:rejected'; exit 64; }
+            for d in ${DECIDE//,/ }; do
+              q "UPDATE camera_reports SET status='${d#*:}', decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id=${d%%:*}" w.json
+              echo "report ${d%%:*}: ${d#*:}, rows $(jq -r '.[0].meta.changes' w.json)"
+            done
+          fi
+          q "SELECT * FROM camera_reports ORDER BY last_at DESC LIMIT 500" all.json
+          jq -r '.[0].results | "reports=\(length) open=\(map(select(.status=="open"))|length)"' all.json
+          if [[ -n "$KEY" ]]; then
+            base64 -d <<<"$KEY" > p.pem; openssl rand -hex 32 > pass
+            jq '.[0].results' all.json | openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -out "$RUNNER_TEMP/out/data.bin"
+            openssl pkeyutl -encrypt -pubin -inkey p.pem -in pass -out "$RUNNER_TEMP/out/pass.bin"
+          fi
+          rm -rf "$RUNNER_TEMP/r"
+      - if: inputs.key != ''
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: reports
+          path: ${{ runner.temp }}/out
+          retention-days: 1
