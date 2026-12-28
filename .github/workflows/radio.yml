@@ -2076,7 +2076,7 @@ jobs:
         timeout-minutes: 70
         env:
           # Space-separated locale list; empty = every locale in shots.json.
-          SHOT_LOCALES: "ja"
+          SHOT_LOCALES: ""
         run: |
           set -euo pipefail
           SCRIPT="$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH/$MOBILE_APP_DIR/store-shots/capture.sh"
