@@ -752,7 +752,7 @@ jobs:
         run: |
           set -o pipefail
           # Output: one line per case, compiler errors without source lines.
-          check() { bash source/modules/hourwave-player/ios-check/run.sh 2>&1 | grep -aE '^(ok  |FAIL|PLAYER CHECK)|error:' | cut -c1-600; }
+          check() { bash source/modules/hourwave-player/ios-check/run.sh 2>&1 | grep -aE '^(ok  |FAIL|PLAYER CHECK)|error:' | cut -c1-3000; }
           echo "== main (control, may fail)"
           PLAYER_SRC="$PWD/control/modules/hourwave-player/ios" check || true
           echo "== the given ref"
