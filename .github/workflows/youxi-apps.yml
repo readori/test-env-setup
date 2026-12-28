@@ -17,7 +17,7 @@ on:
           - rooms
           - admin
       mode:
-        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers; images = count leftover images (read-only); clean = remove leftover youxi images | admin: status = read-only check of the sign-in in front of the admin panel (default = accounts verify, ios verify, rooms deploy, admin status)"
+        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers; images = count leftover images (read-only); clean = remove leftover youxi images | admin: status = read-only check of the sign-in in front of the admin panel; access = create that sign-in (same rule as the reference site); deploy = deploy the panel, only if the sign-in is in place (default = accounts verify, ios verify, rooms deploy, admin status)"
         required: false
         type: choice
         options:
@@ -30,6 +30,7 @@ on:
           - stop
           - images
           - clean
+          - access
         default: default
       ref:
         description: "accounts: Private readori/youxi branch, tag, or SHA | ios: Private readori/youxi branch, tag, or SHA | rooms: Private readori/youxi branch, tag, or SHA (deploy only) (blank = accounts none, must be given, ios main, rooms main)"
@@ -61,7 +62,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) || (inputs.task == 'admin' && !contains(fromJSON('[\"status\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
+    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) || (inputs.task == 'admin' && !contains(fromJSON('[\"status\",\"access\",\"deploy\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -1094,17 +1095,29 @@ jobs:
   # The operator's admin panel of the game, behind the same Cloudflare Access sign-in as ai.readori.com.
   #   status : read-only. Can the deploy token read Access applications, and what kind of rules does the
   #            reference application use? Prints yes/no, counts and rule types only - never e-mails, names or ids.
+  #   access : creates the Access application for the panel if it is missing, attached to the SAME reusable allow
+  #            policy as the reference application (that policy itself is never changed). Prints the application's
+  #            audience tag, which is public: it is part of every sign-in address.
+  #   deploy : refuses unless that application exists, uses exactly that policy, and its audience tag equals the one in
+  #            the source; then deploys the Worker "youxi-admin" on ADMIN_DOMAIN only (no workers.dev, no preview URLs)
+  #            and checks that a visitor who is not signed in is sent to the sign-in page. The Worker checks the sign-in
+  #            token again by itself. The D1 migrations are applied by task accounts (deploy that first).
   admin:
-    if: "${{ inputs.task == 'admin' && contains(fromJSON('[\"status\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)) }}"
+    if: "${{ inputs.task == 'admin' && contains(fromJSON('[\"status\",\"access\",\"deploy\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)) }}"
     name: youxi admin (${{ (inputs.mode == 'default' && 'status' || inputs.mode) }})
     runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions: {}
+    timeout-minutes: 10
+    permissions: { contents: read }
     env:
       REFERENCE_DOMAIN: "ai.readori.com"
       ADMIN_DOMAIN: "youxi-admin.readori.com"
+      WORKER_NAME: "youxi-admin"
+      D1_NAME: "youxi-accounts"
+      WRANGLER_VERSION: "4.151.3"
+      WRANGLER_SEND_METRICS: "false"
+      MODE: ${{ (inputs.mode == 'default' && 'status' || inputs.mode) }}
     steps:
-      - name: Read the sign-in rules (read-only)
+      - name: Check the sign-in rules (creates the panel's own application in mode access only)
         shell: bash
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -1112,13 +1125,104 @@ jobs:
         run: |
           set -euo pipefail
           echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/access/apps"
           f="$RUNNER_TEMP/apps.json"
-          code="$(curl -sS --max-time 30 -o "$f" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/access/apps?per_page=100")"
-          echo "read_access_apps=$code success=$(jq -r '.success' "$f") error_codes=$(jq -rc '[.errors[]?.code]' "$f")"
-          [[ "$code" == 200 ]] || exit 0
-          jq -r --arg d "$REFERENCE_DOMAIN" --arg a "$ADMIN_DOMAIN" '
-            def on($h): (.domain // "" | split("/")[0]) == $h or any(.self_hosted_domains[]?; split("/")[0] == $h);
-            ([.result[] | select(on($d))]) as $r
-            | "reference_apps=\($r|length)", "admin_app_exists=\(any(.result[]; on($a)))",
-              ($r[] | "reference type=\(.type) session=\(.session_duration) idps=\(.allowed_idps|length) auto_redirect=\(.auto_redirect_to_identity) policies=\(.policies|length)",
-                (.policies[]? | "policy decision=\(.decision) reusable=\(.reusable // false) include=\([.include[]?|keys[]]|group_by(.)|map("\(.[0])x\(length)")|join(",")) require=\([.require[]?|keys[]]|join(",")) exclude=\([.exclude[]?|keys[]]|join(","))"))' "$f"
+          list() {
+            code="$(curl -sS --max-time 30 -o "$f" -w '%{http_code}' -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "$api?per_page=100")"
+            [[ "$code" == 200 && "$(jq -r '.success' "$f")" == true ]] || { echo "::error::Could not read Access applications (HTTP $code, codes $(jq -rc '[.errors[]?.code]' "$f"))."; exit 1; }
+          }
+          DEF='def on($h): (.domain // "") == $h or any(.self_hosted_domains[]?; . == $h);'
+          list
+          jq -r --arg d "$REFERENCE_DOMAIN" "$DEF"' .result[] | select(on($d)) | "reference type=\(.type) session=\(.session_duration) idps=\(.allowed_idps|length) auto_redirect=\(.auto_redirect_to_identity)",
+            (.policies[]? | "reference_policy decision=\(.decision) reusable=\(.reusable // false) include=\([.include[]?|keys[]]|group_by(.)|map("\(.[0])x\(length)")|join(","))")' "$f"
+          # The one allow policy of the reference application (whole host, not a sub-path)
+          pol="$(jq -r --arg d "$REFERENCE_DOMAIN" "$DEF"' [.result[] | select(on($d)) | .policies[]? | select(.decision == "allow" and .reusable == true) | .id] | unique | if length == 1 then .[0] else "" end' "$f")"
+          [[ "$pol" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::The reference site does not have exactly one reusable allow policy; nothing changed.'; exit 1; }
+          echo "::add-mask::$pol"
+          count() { jq -r --arg a "$ADMIN_DOMAIN" "$DEF"' [.result[] | select(on($a))] | length' "$f"; }
+          if [[ "$MODE" == access && "$(count)" == 0 ]]; then
+            jq -n --arg a "$ADMIN_DOMAIN" --arg p "$pol" '{name: "youxi-admin", type: "self_hosted", domain: $a, session_duration: "24h", app_launcher_visible: false, http_only_cookie_attribute: true, same_site_cookie_attribute: "lax", policies: [{id: $p, precedence: 1}]}' > "$RUNNER_TEMP/new.json"
+            code="$(curl -sS --max-time 30 -o "$RUNNER_TEMP/made.json" -w '%{http_code}' -X POST -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' --data @"$RUNNER_TEMP/new.json" "$api")"
+            echo "create_admin_app=$code success=$(jq -r '.success' "$RUNNER_TEMP/made.json") error_codes=$(jq -rc '[.errors[]?.code]' "$RUNNER_TEMP/made.json")"
+            [[ "$(jq -r '.success' "$RUNNER_TEMP/made.json")" == true ]] || { echo '::error::Could not create the Access application.'; exit 1; }
+            list
+          fi
+          echo "admin_app_count=$(count)"
+          [[ "$(count)" == 1 ]] || { [[ "$MODE" == status ]] && exit 0; echo '::error::There must be exactly one Access application for the panel.'; exit 1; }
+          same="$(jq -r --arg a "$ADMIN_DOMAIN" --arg p "$pol" "$DEF"' .result[] | select(on($a)) | (.type == "self_hosted" and (.policies | length) == 1 and .policies[0].id == $p and .policies[0].decision == "allow")' "$f")"
+          aud="$(jq -r --arg a "$ADMIN_DOMAIN" "$DEF"' .result[] | select(on($a)) | .aud' "$f")"
+          echo "admin_app_same_policy=$same"
+          echo "admin_app_aud=$aud"
+          [[ "$same" == true && "$aud" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::The panel does not use the same rule as the reference site.'; exit 1; }
+          echo "ACCESS_AUD=$aud" >> "$GITHUB_ENV"
+
+      - name: Checkout private source
+        if: "${{ inputs.mode == 'deploy' }}"
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/youxi
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        if: "${{ inputs.mode == 'deploy' }}"
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Deploy the panel
+        if: "${{ inputs.mode == 'deploy' }}"
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          SRC="$GITHUB_WORKSPACE/source"
+          [[ -f "$SRC/accounts/admin/worker.ts" ]] || { echo '::error::This ref has no admin panel.'; exit 1; }
+          [[ "$(jq -r '.aud' "$SRC/server/admin-access.json")" == "$ACCESS_AUD" ]] || { echo '::error::The audience tag in the source is not the one of the Access application.'; exit 1; }
+          echo "source=$(git -C "$SRC" rev-parse --short=8 HEAD)"
+          curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?name=$D1_NAME&per_page=50" > "$RUNNER_TEMP/d1.json"
+          id="$(jq -r --arg n "$D1_NAME" '[.result[]? | select(.name == $n)][0].uuid // empty' "$RUNNER_TEMP/d1.json")"
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::The accounts database was not found.'; exit 1; }
+          echo "::add-mask::$id"
+          mkdir -p "$RUNNER_TEMP/adm"; cd "$RUNNER_TEMP/adm"
+          cat > wrangler.jsonc <<EOF
+          {
+            "name": "${WORKER_NAME}",
+            "main": "${SRC}/accounts/admin/worker.ts",
+            "compatibility_date": "2026-10-01",
+            "workers_dev": false,
+            "preview_urls": false,
+            "routes": [{ "pattern": "${ADMIN_DOMAIN}", "custom_domain": true }],
+            "d1_databases": [{ "binding": "DB", "database_name": "${D1_NAME}", "database_id": "${id}", "migrations_dir": "${SRC}/accounts/migrations" }]
+          }
+          EOF
+          w() { CI=true npx --yes "wrangler@${WRANGLER_VERSION}" "$@"; }
+          w d1 execute "$D1_NAME" --remote --json --config wrangler.jsonc --command "SELECT COUNT(*) AS n FROM sqlite_master WHERE name = 'admin_log'" > q.json 2> q.err || { echo '::error::Could not read the database.'; exit 1; }
+          [[ "$(jq -r '.[0].results[0].n' q.json)" == 1 ]] || { echo '::error::Migration 0005 is not applied yet: run task accounts, mode deploy, first.'; exit 1; }
+          if ! w deploy --config wrangler.jsonc > d.log 2>&1; then
+            echo 'deploy failed; error codes only:'; { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+' d.log || echo 'no error code found'; } | sort | uniq -c | head -20; exit 1
+          fi
+          echo 'panel_deploy=ok'
+
+      - name: A visitor who is not signed in must land on the sign-in page
+        if: "${{ inputs.mode == 'deploy' }}"
+        shell: bash
+        run: |
+          set -euo pipefail
+          for p in / /app.js /api/overview; do
+            c=000; loc=''
+            for i in $(seq 1 30); do
+              h="$(curl -s --max-time 15 -o /dev/null -w '%{http_code} %{redirect_url}' "https://${ADMIN_DOMAIN}$p" || true)"
+              c="${h%% *}"; loc="$(printf '%s' "${h#* }" | sed -E 's#^https://([^/]+).*#\1#')"
+              [[ "$c" == 302 && "$loc" == *.cloudflareaccess.com ]] && break
+              [[ "$c" == 200 ]] && break
+              sleep 8
+            done
+            echo "signed_out $p: HTTP $c -> $loc"
+            [[ "$c" == 302 && "$loc" == *.cloudflareaccess.com ]] || { echo '::error::The panel is not behind the sign-in.'; exit 1; }
+          done
