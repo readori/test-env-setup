@@ -16,7 +16,7 @@ on:
           - ios
           - rooms
       mode:
-        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers (default = accounts verify, ios verify, rooms deploy)"
+        description: "accounts: verify = tests + dry-run + local smoke (no writes); deploy = verify, then D1 migrations + deploy + health | ios: verify = simulator build; profile = one-time signing setup (needs confirm=WRITE); testflight = signed build + upload | rooms: deploy = build + (re)start; status = health only; stop = remove youxi-* containers; images = count leftover images (read-only); clean = remove leftover youxi images (default = accounts verify, ios verify, rooms deploy)"
         required: false
         type: choice
         options:
@@ -27,6 +27,8 @@ on:
           - testflight
           - status
           - stop
+          - images
+          - clean
         default: default
       ref:
         description: "accounts: Private readori/youxi branch, tag, or SHA | ios: Private readori/youxi branch, tag, or SHA | rooms: Private readori/youxi branch, tag, or SHA (deploy only) (blank = accounts none, must be given, ios main, rooms main)"
@@ -58,7 +60,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) }}"
+    if: "${{ (inputs.task == 'accounts' && (!contains(fromJSON('[\"verify\",\"deploy\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.ref == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'rooms' && (!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode)))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -838,6 +840,10 @@ jobs:
   #            Then checks /healthz inside the VM and https://youxi-rooms.readori.com/healthz from here.
   #   status : health + resource use of the youxi-* containers only.
   #   stop   : removes the youxi-* containers (image and network stay).
+  #   images : read-only: counts untagged images on the VM and how many are leftovers of this project.
+  #   clean  : removes only the untagged images made by server/Dockerfile (recognised by their build history),
+  #            never forced, so docker itself refuses anything a container uses. deploy ends with the same step.
+  #            Only counts are printed: the other untagged images belong to other projects on the VM.
   #
   # Rules on the shared VM: touch only youxi-* containers / images / the youxi-net network; CPU and memory
   # limits on every container; no global prune; no published ports (traffic only through the tunnel).
@@ -846,7 +852,7 @@ jobs:
   # contain private source); only key=value summary lines are printed; no artifacts.
 
   rooms:
-    if: "${{ inputs.task == 'rooms' && !(!contains(fromJSON('[\"deploy\",\"status\",\"stop\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode))) }}"
+    if: "${{ inputs.task == 'rooms' && !(!contains(fromJSON('[\"deploy\",\"status\",\"stop\",\"images\",\"clean\"]'), (inputs.mode == 'default' && 'deploy' || inputs.mode))) }}"
     permissions: { contents: read }
     name: Room server (${{ (inputs.mode == 'default' && 'deploy' || inputs.mode) }})
     runs-on: ubuntu-latest
@@ -930,8 +936,42 @@ jobs:
             if $D exec youxi-rooms node -e "fetch(\"http://127.0.0.1:8080/healthz\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))" >/dev/null 2>&1; then echo health_inside=ok; else echo health_inside=fail; fi
             $D stats --no-stream --format "stats_{{.Name}}={{.MemUsage}} cpu {{.CPUPerc}}" youxi-rooms youxi-cloudflared 2>/dev/null | sed "s/stats_youxi-/stats_/; s/-cloudflared/_cloudflared/"'
 
+          # Untagged images: a youxi one has our own Dockerfile steps in its history. Everything else is only counted.
+          cat > "$d/images.sh" <<'REMOTE'
+          free_gb() { df -BG --output=avail "$($D info -f '{{.DockerRootDir}}')" 2>/dev/null | tail -1 | tr -dc 0-9; }
+          scan() {
+            mine=(); stage=0; runtime=0; used=0; other=0; dates=()
+            inuse="$($D ps -aq --no-trunc | xargs -r $D inspect -f '{{.Image}}' | sort -u)"
+            for i in $($D image ls -q --no-trunc --filter dangling=true | sort -u); do
+              h="$($D history --no-trunc --format '{{.CreatedBy}}' "$i" 2>/dev/null)" || h=''
+              if grep -qF 'src/sim' <<<"$h" && grep -qE 'server/build[.]mjs|src/net|src/chat' <<<"$h"; then kind=stage
+              elif grep -qE '"node",? "main[.]mjs"' <<<"$h" && grep -qF 'PORT=8080' <<<"$h" && grep -qE '(in|main[.]mjs) [.]/main[.]mjs' <<<"$h"; then kind=runtime
+              else other=$((other+1)); continue; fi
+              if grep -qxF "$i" <<<"$inuse"; then used=$((used+1)); continue; fi
+              if [ $kind = stage ]; then stage=$((stage+1)); else runtime=$((runtime+1)); fi
+              mine+=("$i"); dates+=("$($D image inspect -f '{{.Created}}' "$i" | cut -c1-10)")
+            done
+          }
+          scan
+          echo "untagged_total=$(( ${#mine[@]} + used + other ))"
+          echo "untagged_youxi_build_stage=$stage"; echo "untagged_youxi_runtime=$runtime"; echo "untagged_youxi_in_use=$used"; echo "untagged_not_youxi=$other"
+          [ ${#dates[@]} -gt 0 ] && echo "youxi_dates=$(printf '%s\n' "${dates[@]}" | sort | sed -n '1p;$p' | paste -sd' ' -)"
+          echo "youxi_tags=$($D image ls youxi-rooms -q | wc -l)"
+          echo "disk_free_gb=$(free_gb)"
+          if [ "$ACT" = clean ]; then
+            gone=0; kept=0
+            for i in "${mine[@]}"; do if $D rmi "$i" >/dev/null 2>&1; then gone=$((gone+1)); else kept=$((kept+1)); fi; done
+            echo "removed=$gone"; echo "refused=$kept"
+            scan; echo "after_youxi=${#mine[@]}"; echo "after_not_youxi=$other"; echo "after_disk_free_gb=$(free_gb)"
+          fi
+          REMOTE
+          images() { { printf '%s\nACT=%s\n' "$PRE" "$1"; cat "$d/images.sh"; } | sshv 'bash -c "$(cat)"'; }
+
           rc=0
           case "$MODE" in
+            images|clean)
+              images "$MODE" > "$d/out" 2> "$d/err" || rc=$?
+              if [[ $rc -eq 0 ]]; then sshv "$PRE; $STATUS" >> "$d/out" 2>> "$d/err" || rc=$?; fi ;;
             status)
               sshv "$PRE; $STATUS" > "$d/out" 2> "$d/err" || rc=$? ;;
             stop)
@@ -980,7 +1020,9 @@ jobs:
                   rm -f ~/youxi-rooms/tunnel.env; echo token=removed
                   \$D image ls youxi-rooms --format '{{.Tag}}' | grep -vx \"\$T\" | xargs -r -I{} \$D rmi youxi-rooms:{} >/dev/null 2>&1; echo old_images=removed
                   sleep 8; echo \"admin_\$(\$D logs youxi-rooms 2>&1 | grep -o 'admin=o[nf]*' | head -1)\"; echo \"turn_\$(\$D logs youxi-rooms 2>&1 | grep -o 'turn=o[nf]*' | head -1)\"; $STATUS" >> "$d/out" 2>> "$d/err" || rc=$?
-              fi ;;
+              fi
+              # 4) the build stage stays behind as an untagged image after every build: remove it (never fails the deploy)
+              if [[ $rc -eq 0 ]]; then images clean >> "$d/out" 2>> "$d/err" || echo leftover_images=failed >> "$d/out"; fi ;;
           esac
           show "$d/out"
           if [[ $rc -ne 0 ]]; then
