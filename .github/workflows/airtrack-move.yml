@@ -1,0 +1,45 @@
+name: AirTrack move (one time)
+# Owner 2026-12-28: the preview is given up and everything goes to the main server. Copies what the preview's database
+# holds and the main one does not make by itself: how flights ended, reports about cameras, the list of aircraft not to be
+# shown. Adds only what is not there yet, changes nothing in the preview's database, prints numbers of rows and nothing else.
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency: { group: airtrack-move, cancel-in-progress: false }
+jobs:
+  move:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      WRANGLER_SEND_METRICS: "false"
+      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+    steps:
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - name: Copy
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077; echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          mkdir -p "$RUNNER_TEMP/move"; cd "$RUNNER_TEMP/move"
+          npm init -y > /dev/null; npm install --silent --no-audit --no-fund wrangler@4 > install.log 2>&1
+          w() { npx --no-install wrangler "$@"; }
+          why() { sed -E 's/\x1b\[[0-9;]*m//g' "$1" | grep -oE 'code: [0-9]+|SQLITE_[A-Z_]+|ERROR\] [A-Za-z ]{0,80}' | sort -u | head -5; }
+          count() {
+            w d1 execute "$1" --remote --json --command "SELECT count(*) AS n FROM $2" > n.json 2> n.log || { why n.log; echo "::error::could not count"; exit 1; }
+            jq -r '.[0].results[0].n' n.json
+          }
+          for t in flight_outcomes camera_reports blocked_list; do
+            echo "$t: preview $(count airtrack-preview $t), main $(count airtrack $t)"
+            w d1 export airtrack-preview --remote --table "$t" --no-schema --output "$t.sql" > x.log 2>&1 || { why x.log; echo '::error::export failed'; exit 1; }
+            sed -E "s/^INSERT INTO /INSERT OR IGNORE INTO /" "$t.sql" > in.sql
+            lines="$(grep -c '^INSERT OR IGNORE INTO ' in.sql || true)"
+            [[ "$lines" -gt 0 ]] || { echo "$t: nothing to copy"; continue; }
+            w d1 execute airtrack --remote --yes --file in.sql > x.log 2>&1 || { why x.log; echo '::error::import failed'; exit 1; }
+            echo "$t: $lines rows sent, main now $(count airtrack $t)"
+          done
+      - if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/move"

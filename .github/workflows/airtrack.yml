@@ -78,13 +78,12 @@ on:
         type: string
         default: ""
       server:
-        description: "[ios] The service the build talks to. preview = the private preview, for internal testers."
+        description: "[ios] The service the build talks to. There is one."
         required: false
         type: choice
         default: production
         options:
           - production
-          - preview
       shots:
         description: "[ios] verify mode only: all = every picture; probe = the short list in apps/ios/tools/probe.sh of the source, with processor time; probe27 = the same list built with Xcode 27.3 on its simulator (xcode-27 runner); store = the raw pictures for the App Store page, by apps/ios/tools/store.sh of the source; limits = no pictures: the road speed-limit file is made from the public map extracts by apps/ios/tools/limits-ci.sh of the source and sent back in the encrypted bundle."
         required: false
@@ -335,7 +334,9 @@ jobs:
           printf '%s' "$KEY" | base64 -d > pub.pem; openssl pkey -pubin -in pub.pem -noout
           token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack operator token v1",hashlib.sha256).hexdigest())')"
           echo "::add-mask::$token"
-          code="$(curl -sS --max-time 30 -o state.json -w '%{http_code}' -H "Authorization: Bearer $token" https://air.readori.com/api/v1/admin/push)"
+          key="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$key"
+          code="$(curl -sS --max-time 30 -o state.json -w '%{http_code}' -H "X-AirTrack-Preview: $key" -H "Authorization: Bearer $token" https://air.readori.com/api/v1/admin/push)"
           echo "status=$code"; [[ "$code" == 200 ]]
           openssl rand -hex 32 > pass
           openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -in state.json -out data.bin
@@ -521,17 +522,15 @@ jobs:
         if: "${{ (inputs.mode == 'default' && 'verify' || inputs.mode) == 'verify' }}"
         shell: bash
         env:
-          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
         run: |
           set -euo pipefail
           cd "$IOS_DIR"
-          WHERE=(); PREVIEW_KEY=''
-          if [[ "$SERVER" == preview ]]; then
-            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
-            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
-            echo "::add-mask::$PREVIEW_KEY"
-            WHERE=(AIRTRACK_SERVER="https://$PREVIEW_DOMAIN" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
-          fi
+          # The service answers nobody without its key (apps/worker/src/private.ts).
+          [[ -n "$SEED" ]] || { echo '::error::No seed for the key of the service.'; exit 78; }
+          APP_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$APP_KEY"
+          WHERE=(AIRTRACK_PREVIEW_KEY="$APP_KEY")
           BUILT=0
           xcodebuild build -project AirTrack.xcodeproj -scheme AirTrack -configuration Debug \
             -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/dd" \
@@ -539,7 +538,7 @@ jobs:
             MARKETING_VERSION="$VERSION_INPUT" CURRENT_PROJECT_VERSION="${BUILD_NUMBER_INPUT:-$GITHUB_RUN_NUMBER}" \
             CODE_SIGNING_ALLOWED=NO ${WHERE[@]+"${WHERE[@]}"} > "$RUNNER_TEMP/build.log" 2>&1 || BUILT=1
           # The log goes into the artifact: without the key.
-          [[ -z "$PREVIEW_KEY" ]] || sed -i '' "s/$PREVIEW_KEY/<key>/g" "$RUNNER_TEMP/build.log"
+          sed -i '' "s/$APP_KEY/<key>/g" "$RUNNER_TEMP/build.log"
           [[ $BUILT == 0 ]] || { bash "$RUNNER_TEMP/errors.sh" "$RUNNER_TEMP/build.log"; echo '::error::Simulator build failed.'; exit 1; }
           APP="$RUNNER_TEMP/dd/Build/Products/Debug-iphonesimulator/AirTrack.app"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")" == "$EXPECTED_BUNDLE_ID" ]] || { echo '::error::Bundle ID mismatch'; exit 65; }
@@ -725,8 +724,8 @@ jobs:
           shot live-today 9
           shot live-ships-a 9 -tab ships
           shot live-ships-b 9 -tab ships -scroll 1
-          if [[ "$SERVER" == preview ]]; then
-            # What the preview says today, of every airport and of the pages that are new.
+          if [[ "$SERVER" != none ]]; then
+            # What the service says today, of every airport and of the pages that are new.
             for a in LAX BUR LGB SNA ONT; do
               shot "preview-$a-today" 9 -live YES -airport "$a"
               shot "preview-$a-today-scrolled" 9 -live YES -airport "$a" -scroll 0.3
@@ -969,21 +968,17 @@ jobs:
         shell: bash
         env:
           ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
-          SEED: ${{ inputs.server == 'preview' && secrets.AIRTRACK_AERODATABOX_KEY || '' }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
         run: |
           set -euo pipefail
           cd "$IOS_DIR"
           ARCHIVE="$RUNNER_TEMP/airtrack.xcarchive"; EXPORT_DIR="$RUNNER_TEMP/airtrack-export"; OPTS="$RUNNER_TEMP/airtrack-export.plist"; LOG="$RUNNER_TEMP/archive.log"
           rm -rf "$ARCHIVE" "$EXPORT_DIR"; mkdir -p "$EXPORT_DIR"
-          # The preview's key is the one airtrack-deploy.yml gives its Worker: derived from the same seed.
-          WHERE=(); WANT_SERVER=''
-          if [[ "$SERVER" == preview ]]; then
-            [[ -n "$SEED" ]] || { echo '::error::No seed for the preview key.'; exit 78; }
-            PREVIEW_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
-            echo "::add-mask::$PREVIEW_KEY"
-            WANT_SERVER="https://$PREVIEW_DOMAIN"
-            WHERE=(AIRTRACK_SERVER="$WANT_SERVER" AIRTRACK_PREVIEW_KEY="$PREVIEW_KEY")
-          fi
+          # The service answers nobody without its key; the job deploy-cloudflare gives it the same one, from the same seed.
+          [[ -n "$SEED" ]] || { echo '::error::No seed for the key of the service.'; exit 78; }
+          APP_KEY="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$APP_KEY"
+          WHERE=(AIRTRACK_PREVIEW_KEY="$APP_KEY")
           # project.yml hands AIRTRACK_*_PROFILE to the target each belongs to.
           xcodebuild archive -project AirTrack.xcodeproj -scheme AirTrack -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$ARCHIVE" \
@@ -1021,13 +1016,12 @@ jobs:
             [[ "$(plutil -extract UIDeviceFamily json -o - "$b/Info.plist")" == '[1]' ]] || { echo '::error::Not an iPhone-only build.'; exit 65; }
           done
           if ls "$APP"/demo-*.json > /dev/null 2>&1; then echo '::error::Demo data must not ship.'; exit 65; fi
-          # The service asked for, in the app and in its widgets, and a key only where it was asked for.
+          # The service of everyone (no other address named), and its key, in the app and in its widgets.
           for b in "$APP" "$WIDGET"; do
-            GOT_SERVER="$(pb AirTrackServer "$b" 2>/dev/null || true)"; GOT_KEY="$(pb AirTrackPreviewKey "$b" 2>/dev/null || true)"
-            [[ "$GOT_SERVER" == "$WANT_SERVER" ]] || { echo '::error::The build does not talk to the service asked for.'; exit 65; }
-            if [[ "$SERVER" == preview ]]; then [[ "$GOT_KEY" == "$PREVIEW_KEY" ]]; else [[ -z "$GOT_KEY" ]]; fi || { echo '::error::The preview key is in the wrong kind of build.'; exit 65; }
+            [[ -z "$(pb AirTrackServer "$b" 2>/dev/null || true)" ]] || { echo '::error::The build names another service.'; exit 65; }
+            [[ "$(pb AirTrackPreviewKey "$b" 2>/dev/null || true)" == "$APP_KEY" ]] || { echo '::error::The key of the service is missing or another.'; exit 65; }
           done
-          echo "Service: $SERVER"
+          echo "Service: production"
           # SDK marker (owner, 2026-12-26): what the executables of the exported IPA say they were built with must be the SDK they were
           # really built with. The linker writes it (LC_BUILD_VERSION "sdk"); Xcode writes DTSDKName / DTXcode into Info.plist. This
           # only reads them and compares them with the selected Xcode: a mismatch stops the step, so nothing is validated or uploaded.
@@ -1398,6 +1392,29 @@ jobs:
           rm -f "$RUNNER_TEMP/put.json"
           echo 'reader_token=set' | tee -a "$GITHUB_STEP_SUMMARY"
 
+      # Before the deploy: without it the service answers nobody.
+      - name: Set the app's key on the Worker
+        if: env.MODE == 'all' || env.MODE == 'cloudflare'
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
+        run: |
+          set -euo pipefail
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the key of the service'; exit 78; }
+          key="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$key"
+          umask 077
+          text="$key" jq -n '{name:"APP_KEY", text:env.text, type:"secret_text"}' > "$RUNNER_TEMP/secret.json"
+          curl -sS --max-time 30 -X PUT -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" -H 'Content-Type: application/json' \
+            --data @"$RUNNER_TEMP/secret.json" \
+            "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/$WORKER_NAME/secrets" > "$RUNNER_TEMP/put.json"
+          rm -f "$RUNNER_TEMP/secret.json"
+          [[ "$(jq -r '.success' "$RUNNER_TEMP/put.json")" == true ]] || { echo '::error::Could not set the key of the service'; exit 1; }
+          rm -f "$RUNNER_TEMP/put.json"
+          echo 'app_key=set' | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: D1 (find or create, migrate) and deploy
         if: env.MODE == 'all' || env.MODE == 'cloudflare'
         shell: bash
@@ -1442,18 +1459,36 @@ jobs:
       - name: Live checks
         id: live
         shell: bash
+        env:
+          SEED: ${{ secrets.AIRTRACK_AERODATABOX_KEY }}
         run: |
           set -uo pipefail
+          [[ -n "$SEED" ]] || { echo '::error::no seed for the key of the service'; exit 78; }
+          key="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview key v1",hashlib.sha256).hexdigest())')"
+          echo "::add-mask::$key"
           SITE_URL="https://$PUBLIC_DOMAIN"
           # A brand-new custom domain needs a few minutes for DNS and its certificate.
-          for i in $(seq 1 30); do [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL/" || true)" == 200 ]] && break; sleep 10; done
+          for i in $(seq 1 30); do [[ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL/support" || true)" == 200 ]] && break; sleep 10; done
           fail=0
           say() { echo "$1" | tee -a "$GITHUB_STEP_SUMMARY"; }
-          code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 "$SITE_URL$1" || echo 000; }
-          for p in / /about/data /api/v1/status /api/v1/airports/LAX/aircraft /api/v1/airports/LAX/summary; do
+          anon() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "${@:2}" "$SITE_URL$1" || echo 000; }
+          code() { curl -s -o "$RUNNER_TEMP/body" -D "$RUNNER_TEMP/head" -w '%{http_code}' --max-time 20 -H "X-AirTrack-Preview: $key" "$SITE_URL$1" || echo 000; }
+          # The website is closed but for help and privacy, and the service answers its app alone.
+          for i in 1 2 3 4 5 6; do [[ "$(anon /api/v1/status)" == 401 ]] && break; sleep 8; done
+          for p in / /api/v1/status /api/v1/airports/LAX/summary /api/v1/airports/LAX/aircraft; do
+            c="$(anon "$p")"; say "without key $p -> $c"; [[ "$c" == 401 ]] || fail=1
+          done
+          for p in / /departures; do
+            c="$(anon "$p" -H 'Accept: text/html')"; say "browser without key $p -> $c"; [[ "$c" == 302 ]] || fail=1
+          done
+          for p in /support /privacy; do
+            c="$(anon "$p" -H 'Accept: text/html')"; say "browser without key $p -> $c"; [[ "$c" == 200 ]] || fail=1
+          done
+          curl -s --max-time 20 -H 'Accept: text/html' "$SITE_URL/support" | grep -q 'data-closed' && say 'website=closed' || { say 'website=open'; fail=1; }
+          for p in / /api/v1/status /api/v1/airports/LAX/aircraft /api/v1/airports/LAX/summary /api/v1/airports/JFK/summary; do
             c=000
             for i in 1 2 3 4 5 6; do c="$(code "$p")"; [[ "$c" == 200 ]] && break; sleep 8; done
-            say "GET $p -> $c"; [[ "$c" == 200 ]] || fail=1
+            say "with key $p -> $c"; [[ "$c" == 200 ]] || fail=1
           done
           c="$(code /api/v1/nope)"; say "GET unknown api path -> $c"; [[ "$c" == 404 ]] || fail=1
           c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H 'Content-Type: application/json' --data '{}' "$SITE_URL/api/v1/ingest/LAX" || echo 000)"
@@ -1463,8 +1498,10 @@ jobs:
           grep -qi '^content-security-policy:' "$RUNNER_TEMP/head" && say 'csp=yes' || { say 'csp=no'; fail=1; }
           code /api/v1/airports/LAX/health > /dev/null
           say "$(jq -r '"version=\(.data.version) source=\(.data.sourceStatus) via=\(.data.lastIngestVia) last_success=\(.data.lastSuccessAt)"' "$RUNNER_TEMP/body" 2>/dev/null || echo 'health=unreadable')"
-          # Told, not required: which airports the site serves, and how old the timetables are that the job feed sends it.
-          for a in LAX SFO LAS DEN ORD ATL JFK; do
+          # Told, not required: how old the timetables are that the job feed sends, and how many aircraft are in the air.
+          code /api/v1/airports > /dev/null; say "airports=$(jq -r '.data.items | length' "$RUNNER_TEMP/body" 2>/dev/null)"
+          for a in LAX JFK; do code "/api/v1/airports/$a/aircraft" > /dev/null; say "sky_${a,,}=aircraft $(jq -r '.data.flights | length' "$RUNNER_TEMP/body" 2>/dev/null)"; done
+          for a in LAX BUR LGB SNA ONT SFO LAS HNL DEN ORD ATL JFK; do
             c="$(code "/api/v1/airports/$a/health")"
             if [[ "$c" == 200 ]]; then
               say "$(A="$a" jq -r '"timetable_\(env.A | ascii_downcase)=flights \(.data.feed.count // 0), made \(.data.feed.at // "never")"' "$RUNNER_TEMP/body" 2>/dev/null || echo "timetable_${a,,}=unreadable")"
@@ -2032,7 +2069,7 @@ jobs:
           echo "AIRCRAFT=$aircraft" >> "$GITHUB_ENV"
           echo "aircraft=$aircraft" | tee -a "$GITHUB_STEP_SUMMARY"
           # The preview holds this token (job preview): derived, so that neither job has to pass it on.
-          want="$MIRROR"; [[ "$want" == on || "$want" == off ]] || want="${MIRROR_NOW:-off}"
+          want="$MIRROR"; [[ "$want" == on || "$want" == off ]] || want=off
           if [[ "$want" == on && -n "$SEED" ]]; then
             other="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
             echo "::add-mask::$other"
@@ -2442,15 +2479,18 @@ jobs:
           [[ -z "$missing" ]] || { echo "::error::repository secrets not set:$missing"; exit 78; }
           [[ "$SWIM_URL" =~ ^tcps://[A-Za-z0-9.-]+:[0-9]{2,5}$ ]] || { echo '::error::AIRTRACK_SWIM_URL must look like tcps://host:port'; exit 78; }
           [[ -n "$SEED" ]] || { echo '::error::no seed for the preview site token'; exit 78; }
-          # The preview site holds the same token (job preview): derived, so that neither job has to pass it on.
-          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack preview ingest v1",hashlib.sha256).hexdigest())')"
+          # The site holds the same token (job cloudflare): derived, so that neither job has to pass it on.
+          token="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack feed ingest v1",hashlib.sha256).hexdigest())')"
           echo "::add-mask::$token"
-          # The public site gets nothing until the service holds a current list of the aircraft not to be shown (apps/feed).
-          public="$(python3 -c 'import hashlib,hmac,os;print(hmac.new(os.environ["SEED"].strip().encode(),b"airtrack feed ingest v1",hashlib.sha256).hexdigest())')"
-          echo "::add-mask::$public"
+          # `private`: the site answers only its testers' app (PRIVATE in wrangler.jsonc). Checked here, as that data may not be
+          # shown to the public without a current list of the aircraft not to be shown: `public` sends nothing without one.
+          audience=public
+          c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "https://$PUBLIC_DOMAIN/api/v1/airports/LAX/summary" || echo 000)"
+          [[ "$c" != 401 ]] || audience=private
+          echo "audience=$audience" | tee -a "$GITHUB_STEP_SUMMARY"
           umask 077
-          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nSWIM_MAX_MEGABYTES=6144\nNODE_OPTIONS=--max-old-space-size=1536\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=private\nPUBLIC_API_URL=https://%s\nPUBLIC_INGEST_TOKEN=%s\n' \
-            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" "$PREVIEW_DOMAIN" "$token" "$PUBLIC_DOMAIN" "$public" > "$RUNNER_TEMP/feed.env"
+          printf 'SWIM_URL=%s\nSWIM_VPN=%s\nSWIM_QUEUE=%s\nSWIM_USER=%s\nSWIM_PASSWORD=%s\nSWIM_TRACK_SECONDS=120\nSWIM_MAX_MEGABYTES=6144\nNODE_OPTIONS=--max-old-space-size=1536\nAPI_URL=https://%s\nINGEST_TOKEN=%s\nFEED_AUDIENCE=%s\n' \
+            "$SWIM_URL" "$SWIM_VPN" "$SWIM_QUEUE" "$SWIM_USER" "$SWIM_PASSWORD" "$PUBLIC_DOMAIN" "$token" "$audience" > "$RUNNER_TEMP/feed.env"
           echo 'settings=present' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - *cloudflared
