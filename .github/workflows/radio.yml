@@ -720,10 +720,24 @@ jobs:
   ios-player-check:
     if: "${{ inputs.task == 'ios-player-check' && inputs.ref != '' }}"
     permissions: { contents: read }
-    name: Radio iOS player check
-    runs-on: macos-26
-    timeout-minutes: 25
+    name: Radio iOS player check (${{ matrix.os }})
+    # Two pools: arm64 machines are often all taken.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
+      - name: Checkout private Radio source (main, the control)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/Radio
+          ref: main
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: control
+          fetch-depth: 1
+          persist-credentials: false
       - name: Checkout private Radio source
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -738,8 +752,11 @@ jobs:
         run: |
           set -o pipefail
           # Output: one line per case, compiler errors without source lines.
-          bash source/modules/hourwave-player/ios-check/run.sh 2>&1 \
-            | grep -aE '^(ok  |FAIL|PLAYER CHECK)|error:' | cut -c1-600
+          check() { bash source/modules/hourwave-player/ios-check/run.sh 2>&1 | grep -aE '^(ok  |FAIL|PLAYER CHECK)|error:' | cut -c1-600; }
+          echo "== main (control, may fail)"
+          PLAYER_SRC="$PWD/control/modules/hourwave-player/ios" check || true
+          echo "== the given ref"
+          check
 
   ios:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.version == '' || inputs.build_number == '') }}"
