@@ -940,14 +940,14 @@ jobs:
           cat > "$d/images.sh" <<'REMOTE'
           free_gb() { df -BG --output=avail "$($D info -f '{{.DockerRootDir}}')" 2>/dev/null | tail -1 | tr -dc 0-9; }
           scan() {
-            mine=(); stage=0; runtime=0; used=0; other=0; dates=()
+            mine=(); usedids=''; stage=0; runtime=0; used=0; other=0; dates=()
             inuse="$($D ps -aq --no-trunc | xargs -r $D inspect -f '{{.Image}}' | sort -u)"
             for i in $($D image ls -q --no-trunc --filter dangling=true | sort -u); do
               h="$($D history --no-trunc --format '{{.CreatedBy}}' "$i" 2>/dev/null)" || h=''
               if grep -qF 'src/sim' <<<"$h" && grep -qE 'server/build[.]mjs|src/net|src/chat' <<<"$h"; then kind=stage
               elif grep -qE '"node",? "main[.]mjs"' <<<"$h" && grep -qF 'PORT=8080' <<<"$h" && grep -qE '(in|main[.]mjs) [.]/main[.]mjs' <<<"$h"; then kind=runtime
               else other=$((other+1)); continue; fi
-              if grep -qxF "$i" <<<"$inuse"; then used=$((used+1)); continue; fi
+              if grep -qxF "$i" <<<"$inuse"; then used=$((used+1)); usedids="$usedids $i"; continue; fi
               if [ $kind = stage ]; then stage=$((stage+1)); else runtime=$((runtime+1)); fi
               mine+=("$i"); dates+=("$($D image inspect -f '{{.Created}}' "$i" | cut -c1-10)")
             done
@@ -956,13 +956,21 @@ jobs:
           echo "untagged_total=$(( ${#mine[@]} + used + other ))"
           echo "untagged_youxi_build_stage=$stage"; echo "untagged_youxi_runtime=$runtime"; echo "untagged_youxi_in_use=$used"; echo "untagged_not_youxi=$other"
           [ ${#dates[@]} -gt 0 ] && echo "youxi_dates=$(printf '%s\n' "${dates[@]}" | sort | sed -n '1p;$p' | paste -sd' ' -)"
+          # The same count including intermediate build layers (docker image ls -a), and which container holds an untagged youxi image
+          layers() { $D image ls -aq --no-trunc --filter dangling=true | sort -u | wc -l; }
+          echo "untagged_with_layers=$(layers)"
+          for c in $($D ps -aq); do
+            x="$($D inspect -f '{{.Image}} {{.Name}} {{.State.Status}} {{.Created}}' "$c")"
+            case " $usedids " in *" ${x%% *} "*) read -r _ n st cr <<<"$x"; case "$n" in /youxi*) ;; *) n=/not-youxi-name ;; esac; echo "held_by=${n#/} $st ${cr:0:10}" ;; esac
+          done
+          echo "running_image_tagged=$($D inspect -f '{{.Config.Image}}' youxi-rooms | grep -c '^youxi-rooms:')"
           echo "youxi_tags=$($D image ls youxi-rooms -q | wc -l)"
           echo "disk_free_gb=$(free_gb)"
           if [ "$ACT" = clean ]; then
             gone=0; kept=0
             for i in "${mine[@]}"; do if $D rmi "$i" >/dev/null 2>&1; then gone=$((gone+1)); else kept=$((kept+1)); fi; done
             echo "removed=$gone"; echo "refused=$kept"
-            scan; echo "after_youxi=${#mine[@]}"; echo "after_not_youxi=$other"; echo "after_disk_free_gb=$(free_gb)"
+            scan; echo "after_youxi=${#mine[@]}"; echo "after_not_youxi=$other"; echo "after_with_layers=$(layers)"; echo "after_disk_free_gb=$(free_gb)"
           fi
           REMOTE
           images() { { printf '%s\nACT=%s\n' "$PRE" "$1"; cat "$d/images.sh"; } | sshv 'bash -c "$(cat)"'; }
