@@ -63,7 +63,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "Private source commit: $(git rev-parse --short=8 HEAD)"
-          node --test test/ > "$RUNNER_TEMP/test.log" 2>&1 || { grep -E '^(not ok|# (pass|fail))' "$RUNNER_TEMP/test.log" || true; exit 1; }
+          npm test --silent > "$RUNNER_TEMP/test.log" 2>&1 || { grep -E '^(not ok|# (pass|fail))' "$RUNNER_TEMP/test.log" || true; exit 1; }
           grep -E '(pass|fail) [0-9]+$' "$RUNNER_TEMP/test.log" || true
           log="$RUNNER_TEMP/dry-run.log"
           npx --yes "wrangler@${WRANGLER_VERSION}" deploy --dry-run > "$log" 2>&1 || {
