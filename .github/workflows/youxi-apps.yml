@@ -1183,7 +1183,7 @@ jobs:
           set -euo pipefail
           SRC="$GITHUB_WORKSPACE/source"
           [[ -f "$SRC/accounts/admin/worker.ts" ]] || { echo '::error::This ref has no admin panel.'; exit 1; }
-          [[ "$(jq -r '.aud' "$SRC/server/admin-access.json")" == "$ACCESS_AUD" ]] || { echo '::error::The audience tag in the source is not the one of the Access application.'; exit 1; }
+          [[ "$(jq -r '.aud' "$SRC/src/access/admin-access.json")" == "$ACCESS_AUD" ]] || { echo '::error::The audience tag in the source is not the one of the Access application.'; exit 1; }
           echo "source=$(git -C "$SRC" rev-parse --short=8 HEAD)"
           curl -sS --max-time 30 -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database?name=$D1_NAME&per_page=50" > "$RUNNER_TEMP/d1.json"
           id="$(jq -r --arg n "$D1_NAME" '[.result[]? | select(.name == $n)][0].uuid // empty' "$RUNNER_TEMP/d1.json")"
