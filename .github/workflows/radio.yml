@@ -762,7 +762,7 @@ jobs:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.version == '' || inputs.build_number == '') }}"
     permissions: { contents: read }
     name: Build Radio iOS
-    runs-on: macos-15-intel
+    runs-on: macos-26-intel
     timeout-minutes: 150
 
     env:
