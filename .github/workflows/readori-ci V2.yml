@@ -97,6 +97,12 @@ on:
           - "actual"
           - "keep"
 
+      source_ref:
+        description: "Branch of readori/readori to build. Blank = default branch."
+        required: false
+        default: ""
+        type: string
+
 permissions:
   contents: read
 
@@ -153,9 +159,21 @@ jobs:
     # 2. CLONE PRIVATE REPO
     # ==============================================
     - name: Clone readori/readori
+      env:
+        SOURCE_REF: ${{ inputs.source_ref }}
       run: |
-        git clone --depth=50 git@github-app:readori/readori.git core_project
+        set -euo pipefail
+        clone_args=(--depth=50)
+        if [[ -n "$SOURCE_REF" ]]; then
+          if [[ ! "$SOURCE_REF" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]; then
+            echo "::error::source_ref must be a plain branch name"
+            exit 1
+          fi
+          clone_args+=(--branch "$SOURCE_REF")
+        fi
+        git clone "${clone_args[@]}" git@github-app:readori/readori.git core_project
         echo "[clone] $(git -C core_project rev-parse --short HEAD)"
+        echo "[clone-ref] $(git -C core_project rev-parse --abbrev-ref HEAD)"
 
     - name: Normalize accidental nested Readori overlay
       run: |
