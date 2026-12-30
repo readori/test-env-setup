@@ -720,8 +720,8 @@ jobs:
     if: "${{ inputs.task == 'ios' && !(!contains(fromJSON('[\"verify\",\"archive\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)) || inputs.version == '' || inputs.build_number == '') }}"
     permissions: { contents: read }
     name: Build Radio iOS
-    runs-on: macos-26
-    timeout-minutes: 90
+    runs-on: macos-26-intel
+    timeout-minutes: 170
 
     env:
       PRIVATE_SOURCE_REPOSITORY: "readori/Radio"
@@ -2073,7 +2073,7 @@ jobs:
       - name: Store screenshots (simulator)
         if: ${{ env.MODE == 'verify' && inputs.smoke == 'screenshots' }}
         shell: bash
-        timeout-minutes: 35
+        timeout-minutes: 80
         run: |
           set -euo pipefail
           SCRIPT="$GITHUB_WORKSPACE/$PRIVATE_SOURCE_PATH/$MOBILE_APP_DIR/store-shots/capture.sh"
