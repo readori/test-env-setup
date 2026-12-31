@@ -13,7 +13,7 @@ on:
         required: false
         type: string
       note:
-        description: "Why, for the owner's panel; a note that is there already stays. No quotes."
+        description: "Why, for the owner's panel; a note that is there already stays."
         required: false
         type: string
 permissions: {}
@@ -22,41 +22,50 @@ jobs:
   reports:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      WRANGLER_SEND_METRICS: "false"
-      CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-      CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      KEY: ${{ inputs.key }}
-      DECIDE: ${{ inputs.decide }}
-      NOTE: ${{ inputs.note }}
     steps:
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
+      # Asks Cloudflare's own API, so that nothing is installed where its token is. The inputs are read from the event's
+      # file: as `env` they would be printed at the top of the step, the note included.
       - name: Reports
         shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -euo pipefail
           umask 077; echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          input() { jq -r --arg k "$1" '.inputs[$k] // ""' "$GITHUB_EVENT_PATH"; }
+          KEY="$(input key)"; DECIDE="$(input decide)"; NOTE="$(input note)"
           mkdir -p "$RUNNER_TEMP/r" "$RUNNER_TEMP/out"; cd "$RUNNER_TEMP/r"
-          npm init -y > /dev/null; npm install --silent --no-audit --no-fund wrangler@4 > install.log 2>&1
-          q() { npx --no-install wrangler d1 execute airtrack --remote --json --command "$1" > "$2" 2> q.log || { grep -oE 'code: [0-9]+|SQLITE_[A-Z_]+' q.log | sort -u; echo '::error::query failed'; exit 1; }; }
+          trap 'rm -rf "$RUNNER_TEMP/r"' EXIT
+          printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" > auth
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/d1/database"
+          curl -sS --max-time 60 -H @auth "$api?name=airtrack" -o found.json || { echo '::error::Cloudflare did not answer'; exit 1; }
+          id="$(jq -r '[.result[]? | select(.name == "airtrack") | .uuid] | first // ""' found.json)"
+          [[ "$id" =~ ^[0-9a-f-]{36}$ ]] || { echo '::error::the database was not found'; exit 1; }
+          echo "::add-mask::$id"
+          # q <file for the answer> <SQL> [values]: values go apart from the SQL.
+          q() {
+            local out="$1" sql="$2"; shift 2
+            jq -n --arg sql "$sql" '{sql: $sql, params: $ARGS.positional}' --args "$@" > ask.json
+            curl -sS --max-time 60 -H @auth -H 'Content-Type: application/json' --data-binary @ask.json "$api/$id/query" -o "$out" \
+              && jq -e '.success == true' "$out" > /dev/null \
+              || { jq -r '.errors[]?.code | "code: \(.)"' "$out" 2>/dev/null || true; echo '::error::query failed'; exit 1; }
+          }
           if [[ -n "$DECIDE" ]]; then
             [[ "$DECIDE" =~ ^[0-9]+:(accepted|rejected)(,[0-9]+:(accepted|rejected))*$ ]] || { echo '::error::decide is not id:accepted,id:rejected'; exit 64; }
-            [[ "$NOTE" != *[\'\"\\\;]* && ${#NOTE} -le 200 ]] || { echo '::error::no quotes in the note'; exit 64; }
+            (( ${#NOTE} <= 200 )) || { echo '::error::the note is too long'; exit 64; }
             for d in ${DECIDE//,/ }; do
-              q "UPDATE camera_reports SET status='${d#*:}', decided_at=strftime('%Y-%m-%dT%H:%M:%fZ','now'), decision_note=COALESCE(decision_note, NULLIF('$NOTE','')) WHERE id=${d%%:*}" w.json
-              echo "report ${d%%:*}: ${d#*:}, rows $(jq -r '.[0].meta.changes' w.json)"
+              q w.json "UPDATE camera_reports SET status = ?1, decided_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), decision_note = COALESCE(decision_note, NULLIF(?2, '')) WHERE id = CAST(?3 AS INTEGER)" "${d#*:}" "$NOTE" "${d%%:*}"
+              echo "report ${d%%:*}: ${d#*:}, rows $(jq -r '.result[0].meta.changes' w.json)"
             done
           fi
-          q "SELECT * FROM camera_reports ORDER BY last_at DESC LIMIT 500" all.json
-          jq -r '.[0].results | "reports=\(length) open=\(map(select(.status=="open"))|length)"' all.json
+          q all.json "SELECT * FROM camera_reports ORDER BY last_at DESC LIMIT 500"
+          jq -r '.result[0].results | "reports=\(length) open=\(map(select(.status=="open"))|length)"' all.json
           if [[ -n "$KEY" ]]; then
             base64 -d <<<"$KEY" > p.pem; openssl rand -hex 32 > pass
-            jq '.[0].results' all.json | openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -out "$RUNNER_TEMP/out/data.bin"
+            jq '.result[0].results' all.json | openssl enc -aes-256-cbc -pbkdf2 -pass file:pass -out "$RUNNER_TEMP/out/data.bin"
             openssl pkeyutl -encrypt -pubin -inkey p.pem -in pass -out "$RUNNER_TEMP/out/pass.bin"
           fi
-          rm -rf "$RUNNER_TEMP/r"
       - if: inputs.key != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

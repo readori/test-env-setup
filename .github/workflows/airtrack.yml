@@ -43,7 +43,6 @@ on:
           - swimtest-status
           - swimtest-compare
           - swimtest-stop
-          - swimtest-sample
           - feed
           - feed-status
           - feed-stop
@@ -65,7 +64,7 @@ on:
         type: string
         default: ""
       artifact_key:
-        description: "ios: verify mode only: RSA public key (PEM, base64 on one line) to encrypt screenshots to. Empty = no artifact. | deploy: swimtest-sample: base64 of a PEM public key. The artifact is encrypted to it."
+        description: "ios: verify mode only: RSA public key (PEM, base64 on one line) to encrypt screenshots to. Empty = no artifact."
         required: false
         type: string
         default: ""
@@ -102,7 +101,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'testflight-info' && (inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\",\"store\"]'), (inputs.mode == 'default' && 'show' || inputs.mode)))) || (inputs.task == 'push-state' && (inputs.key == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)))) }}"
+    if: "${{ (inputs.task == 'testflight-info' && (inputs.ref == '' || !contains(fromJSON('[\"show\",\"apply\",\"store\"]'), (inputs.mode == 'default' && 'show' || inputs.mode)))) || (inputs.task == 'push-state' && (inputs.key == '')) || (inputs.task == 'ios' && (!contains(fromJSON('[\"verify\",\"profile\",\"testflight\"]'), (inputs.mode == 'default' && 'verify' || inputs.mode)))) || (inputs.task == 'deploy' && (!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode)))) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -488,9 +487,10 @@ jobs:
           test -d AirTrack.xcodeproj && echo 'Project generated.'
           # Prints only the location and text of errors, never the source lines around them: a diagnostic
           # is "path:line:col: error: text" or a tool's own "error: text" at the start of a line, and the
-          # lines of source a compiler shows around it never start like that.
+          # lines of source a compiler shows around it never start like that. Of a failed test only the kind of
+          # check is shown, not the values it compared.
           cat > "$RUNNER_TEMP/errors.sh" <<'SH'
-          grep -E '^(/[^:]+:[0-9]+(:[0-9]+)?: |[A-Za-z0-9_.+-]+: )?(error|fatal error): ' "$1" | sed -E "s#/[^ :']*/apps/ios/##g; s#/Users/[^/ ]+#/Users/<user>#g" | cut -c1-300 | sort -u | head -60 | while IFS= read -r l; do echo "::error::$l"; done
+          grep -E '^(/[^:]+:[0-9]+(:[0-9]+)?: |[A-Za-z0-9_.+-]+: )?(error|fatal error): ' "$1" | sed -E "s#/[^ :']*/apps/ios/##g; s#/Users/[^/ ]+#/Users/<user>#g; s#(XCT[A-Za-z]+ failed).*#\1#" | cut -c1-300 | sort -u | head -60 | while IFS= read -r l; do echo "::error::$l"; done
           SH
 
       - name: Test the logic package
@@ -1109,16 +1109,13 @@ jobs:
   #   swimtest-compare : read-only for the recorder: builds and ships the image of ref and runs its comparison once in a
   #                container of its own (the recording against the landings the site saw). Numbers only.
   #   swimtest-stop   : removes the container `airtrack-swimtest` (image and volume stay).
-  #   swimtest-sample : read-only: the recorded messages of about one flight in twenty-five and of the flights
-  #                that were cancelled or diverted, for writing the
-  #                reader against real messages. They leave the job only as an artifact encrypted to the public
-  #                key given as artifact_key; nothing of them is printed. The one artifact this workflow makes.
   #   feed-replay : read-only for the recording: builds the timetable maker (apps/feed) of ref, runs its selftests,
   #                ships it and has it read the last two days of the recording once, in a container of its own.
   #                Prints totals per airport, and the site's own comparison of the planned times with its timetable.
   #   feed       : the same image as the service `airtrack-feed`: it takes the recorder's place on the queue (one
   #                consumer), reads the recording, follows the feed and sends each airport's timetable to the
-  #                site, which answers its testers' app only. If it does not connect, the recorder comes back.
+  #                site, which answers its testers' app only. If it does not connect, the feed
+  #                or the recorder that ran before comes back.
   #   feed-status : read-only: state, health, memory, the last counts and totals.
   #   feed-stop  : removes the container `airtrack-feed` (image and volume stay). `swimtest` brings the recorder back.
   #
@@ -1132,11 +1129,11 @@ jobs:
   # touch only airtrack-* containers, images and volumes; CPU and memory limits; no global prune; no
   # published ports. Public repo, public logs: GitHub-owned actions only, pinned to SHAs; secrets only on
   # the steps that need them; VM host, account id, zone id and database id are masked; tool
-  # output goes to files and only allow-listed lines are printed; no artifacts but the encrypted one of swimtest-sample.
+  # output goes to files and only allow-listed lines are printed; no artifacts.
   # Owner 2026-12-28: the website is closed and the preview deleted; one Worker, every request needs its key.
 
   deploy-request:
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) }}"
     permissions: { contents: read }
     env:
       WORKER_NAME: "airtrack"
@@ -1170,7 +1167,7 @@ jobs:
             mode="$(val MODE)"; ref="$(val REF)"
             [[ "$ref" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::REF in a request must be a full 40-character commit SHA.'; exit 64; }
           fi
-          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|swimtest-sample|feed|feed-status|feed-stop|feed-replay)$ ]] || { echo '::error::unsupported mode'; exit 64; }
+          [[ "$mode" =~ ^(all|cloudflare|collector|status|stop|swimtest|swimtest-status|swimtest-compare|swimtest-stop|feed|feed-status|feed-stop|feed-replay)$ ]] || { echo '::error::unsupported mode'; exit 64; }
           [[ "$ref" =~ ^[A-Za-z0-9._/][A-Za-z0-9._/-]*$ && ${#ref} -le 200 ]] || { echo '::error::invalid ref'; exit 64; }
           echo "mode=$mode" | tee -a "$GITHUB_OUTPUT"
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
@@ -1179,7 +1176,7 @@ jobs:
     permissions: { contents: read }
     name: Cloudflare (${{ needs.deploy-request.outputs.mode }})
     needs: deploy-request
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"cloudflare\",\"status\"]'), needs.deploy-request.outputs.mode)) }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"cloudflare\",\"status\"]'), needs.deploy-request.outputs.mode)) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -1495,7 +1492,7 @@ jobs:
     permissions: { contents: read }
     name: VM facts
     needs: deploy-request
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), needs.deploy-request.outputs.mode)) }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (contains(fromJSON('[\"all\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), needs.deploy-request.outputs.mode)) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
@@ -1611,7 +1608,7 @@ jobs:
     permissions: { contents: read }
     name: Collector (${{ needs.deploy-vm.outputs.arch }})
     needs: [deploy-request, deploy-cloudflare, deploy-vm]
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (!cancelled() && needs.deploy-vm.result == 'success' && ((needs.deploy-request.outputs.mode == 'all' && needs.deploy-cloudflare.result == 'success') || needs.deploy-request.outputs.mode == 'collector')) }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (!cancelled() && needs.deploy-vm.result == 'success' && ((needs.deploy-request.outputs.mode == 'all' && needs.deploy-cloudflare.result == 'success') || needs.deploy-request.outputs.mode == 'collector')) }}"
     runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 25
     env:
@@ -1766,7 +1763,7 @@ jobs:
     permissions: { contents: read }
     name: Feed test (${{ needs.deploy-request.outputs.mode }})
     needs: [deploy-request, deploy-vm]
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'swimtest') && needs.deploy-vm.result == 'success') }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'swimtest') && needs.deploy-vm.result == 'success') }}"
     runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 25
     env:
@@ -1879,6 +1876,10 @@ jobs:
           vm 'umask 077; mkdir -p ~/airtrack; cat > ~/airtrack/swimtest.env; echo env=staged' < "$RUNNER_TEMP/swimtest.env"
           rm -f "$RUNNER_TEMP/swimtest.env"
           T=240 vm "S=$SHA"'
+            # One consumer on the queue: the timetable maker is stopped first, on purpose, with feed-stop.
+            if [ "$($D inspect -f "{{.State.Running}}" airtrack-feed 2>/dev/null)" = true ]; then
+              rm -f ~/airtrack/swimtest.env; echo swimtest=refused_feed_is_running; exit 7
+            fi
             $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
             $D rm -f airtrack-swimtest >/dev/null 2>&1
             rc=0
@@ -1929,48 +1930,6 @@ jobs:
             R=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null || true)
             [ "$R" = "airtrack-swimtest:$S" ] || $D rmi "airtrack-swimtest:$S" >/dev/null 2>&1; echo compare_image=removed' | tee -a "$GITHUB_STEP_SUMMARY"
 
-      # The messages pass this runner in a file and leave it encrypted; vm.sh prints none of their lines.
-      - name: Sample (encrypted)
-        if: env.MODE == 'swimtest-sample'
-        shell: bash
-        env:
-          ARTIFACT_KEY: ${{ inputs.artifact_key }}
-          TUNNEL_SERVICE_TOKEN_ID: ${{ secrets.ORACLE_ACCESS_CLIENT_ID }}
-          TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
-        run: |
-          set -euo pipefail
-          [[ -n "$ARTIFACT_KEY" ]] || { echo '::error::artifact_key is required'; exit 64; }
-          work="$RUNNER_TEMP/sample"; mkdir -p "$work/enc"; cd "$work"
-          printf '%s' "$ARTIFACT_KEY" | base64 -d > key.pem
-          openssl pkey -pubin -in key.pem -noout || { echo '::error::artifact_key is not a public key'; exit 64; }
-          remote=$(cat <<'REMOTE'
-          I=$($D inspect -f "{{.Config.Image}}" airtrack-swimtest 2>/dev/null) || { echo sample=no_recorder; exit 7; }
-          $D run --rm --read-only --network none --cpus 0.5 --memory 256m --pids-limit 64 --cap-drop ALL \
-            --security-opt no-new-privileges --tmpfs /tmp:size=8m -v airtrack-swimtest-data:/data:ro --entrypoint sh "$I" -c \
-            'all() { zcat /data/swim/*.jsonl.gz 2>/dev/null; };
-             all | grep -E "msgType=.{1,2}flightPlanCancellation|iversionCancelData|diversionIndicator>(AIRBORN|GROUND)" | grep -oE "flightRef=.{1,2}[0-9]+" | sort -u | head -400 > /tmp/refs;
-             { all | grep -E "flightRef=.{1,2}[0-9]*7[0-3][^0-9]"; all | grep -v "msgType=.{1,2}FlightSectors" | grep -F -f /tmp/refs; } | gzip -9 | base64' | sed "s/^/B64 /"
-          echo sample=sent
-          REMOTE
-          )
-          T=600 bash "$RUNNER_TEMP/ssh/vm.sh" "$remote" | tee -a "$GITHUB_STEP_SUMMARY"
-          grep '^B64 ' "$RUNNER_TEMP/ssh/out" | cut -c5- | base64 -d > sample.jsonl.gz
-          : > "$RUNNER_TEMP/ssh/out"
-          echo "sample_lines=$(zcat sample.jsonl.gz | wc -l) sample_kb=$(( $(stat -c %s sample.jsonl.gz) / 1024 ))" | tee -a "$GITHUB_STEP_SUMMARY"
-          openssl rand -hex 32 > pass
-          openssl enc -aes-256-cbc -pbkdf2 -salt -pass file:pass -in sample.jsonl.gz -out enc/data.bin
-          openssl pkeyutl -encrypt -pubin -inkey key.pem -in pass -out enc/pass.bin
-          rm -f sample.jsonl.gz pass key.pem
-
-      - name: Upload the encrypted sample
-        if: env.MODE == 'swimtest-sample'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: airtrack-feed-sample
-          path: ${{ runner.temp }}/sample/enc
-          retention-days: 1
-          if-no-files-found: error
-
       - name: Stop
         if: env.MODE == 'swimtest-stop'
         shell: bash
@@ -2001,7 +1960,7 @@ jobs:
     permissions: { contents: read }
     name: Feed (${{ needs.deploy-request.outputs.mode }})
     needs: [deploy-request, deploy-vm]
-    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"swimtest-sample\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'feed') && needs.deploy-vm.result == 'success') }}"
+    if: "${{ inputs.task == 'deploy' && !(!contains(fromJSON('[\"all\",\"cloudflare\",\"collector\",\"status\",\"stop\",\"swimtest\",\"swimtest-status\",\"swimtest-compare\",\"swimtest-stop\",\"feed\",\"feed-status\",\"feed-stop\",\"feed-replay\"]'), (inputs.mode == 'default' && 'status' || inputs.mode))) && (startsWith(needs.deploy-request.outputs.mode, 'feed') && needs.deploy-vm.result == 'success') }}"
     runs-on: ${{ needs.deploy-vm.outputs.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
     timeout-minutes: 75
     env:
@@ -2115,7 +2074,8 @@ jobs:
           docker save "airtrack-feed:$SHA" | gzip -1 | T=900 vm 'gunzip | $D load -q >/dev/null && echo image_load=ok'
           vm "S=$SHA"'; $D image inspect "airtrack-feed:$S" >/dev/null 2>&1 && echo image_present=yes || { echo image_present=no; exit 7; }'
 
-      # One consumer on the queue: the recorder is stopped first, and started again when this does not connect.
+      # One consumer on the queue: the feed or the recorder that runs is stopped first, and started again when
+      # this does not connect.
       # Started without a restart policy: a refused login must not be repeated against the account.
       - name: Start the container
         if: env.MODE == 'feed'
@@ -2135,8 +2095,19 @@ jobs:
             $D volume inspect airtrack-swimtest-data >/dev/null 2>&1 || $D volume create airtrack-swimtest-data >/dev/null
             had=$($D inspect -f "{{.State.Running}}" airtrack-swimtest 2>/dev/null || true)
             $D stop -t 20 airtrack-swimtest >/dev/null 2>&1
-            $D rm -f airtrack-feed >/dev/null 2>&1
-            back() { if [ "$had" = true ]; then $D start airtrack-swimtest >/dev/null 2>&1 && echo recorder=back; fi; }
+            # The feed that runs is stopped and kept, with its settings, until the new one has connected.
+            has() { $D container inspect "$1" >/dev/null 2>&1; }
+            if has airtrack-feed; then $D rm -f airtrack-feed-old >/dev/null 2>&1
+            elif has airtrack-feed-old; then $D rename airtrack-feed-old airtrack-feed; fi
+            if has airtrack-feed; then
+              $D stop -t 30 airtrack-feed >/dev/null 2>&1; $D rename airtrack-feed airtrack-feed-old && echo old_feed=kept
+            fi
+            back() {
+              if has airtrack-feed-old; then
+                $D rm -f airtrack-feed >/dev/null 2>&1
+                $D rename airtrack-feed-old airtrack-feed && $D start airtrack-feed >/dev/null 2>&1 && echo old_feed=back
+              elif [ "$had" = true ]; then $D start airtrack-swimtest >/dev/null 2>&1 && echo recorder=back; fi
+            }
             rc=0
             $D run -d --name airtrack-feed --restart no --read-only --tmpfs /tmp:size=16m \
               --cpus 2 --memory 2g --pids-limit 192 --cap-drop ALL --security-opt no-new-privileges \
@@ -2155,7 +2126,7 @@ jobs:
             echo "swim_log=$(echo "${l:-connection=silent}" | tr "=" ":")"
             if [ "$l" = "connection=open" ]; then
               $D update --restart on-failure:5 airtrack-feed >/dev/null; echo feed=started
-              $D rm -f airtrack-swimtest >/dev/null 2>&1; echo recorder=removed
+              $D rm -f airtrack-swimtest airtrack-feed-old >/dev/null 2>&1; echo recorder=removed
             else
               $D rm -f airtrack-feed >/dev/null 2>&1; echo feed=removed; back; exit 7
             fi
@@ -2196,7 +2167,7 @@ jobs:
           TUNNEL_SERVICE_TOKEN_SECRET: ${{ secrets.ORACLE_ACCESS_CLIENT_SECRET }}
         run: |
           set -euo pipefail
-          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-feed >/dev/null 2>&1; echo stopped=airtrack-feed' | tee -a "$GITHUB_STEP_SUMMARY"
+          bash "$RUNNER_TEMP/ssh/vm.sh" '$D rm -f airtrack-feed airtrack-feed-old >/dev/null 2>&1; echo stopped=airtrack-feed' | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Report (counts only)
         if: env.MODE != 'feed-replay'
