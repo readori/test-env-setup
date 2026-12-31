@@ -182,6 +182,20 @@ jobs:
           npx vitest run tests --reporter=dot --silent
           echo '- typecheck / unit tests: PASS' >> "$GITHUB_STEP_SUMMARY"
 
+      # Lint tools live in their own folder with their own lockfile (private T213); one shard is enough.
+      - name: Lint (ESLint, circular imports, unused exports)
+        if: steps.layout.outputs.ready == 'true' && matrix.shard == 1
+        shell: bash
+        working-directory: ${{ env.PRIVATE_SOURCE_PATH }}
+        env:
+          CI: 'true'
+        run: |
+          set -euo pipefail
+          if [[ ! -f tools/lint/package-lock.json ]]; then echo 'no tools/lint at this ref, skipped'; exit 0; fi
+          npm ci --ignore-scripts --no-audit --no-fund --loglevel=error --prefix tools/lint
+          npm run --silent lint
+          echo '- lint: PASS' >> "$GITHUB_STEP_SUMMARY"
+
       - name: Build and budget gate (no deploy)
         if: steps.layout.outputs.ready == 'true'
         shell: bash
