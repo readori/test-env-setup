@@ -37,6 +37,7 @@ on:
           - key
           - panel
           - shop
+          - telegram
         default: default
       version:
         description: "[xunine] Release tag, e.g. v1.0.10 (upgrade, ws-bridge, ws-check); ws-rollback: the version to put back"
@@ -121,7 +122,7 @@ concurrency:
 jobs:
   # Stops a combination the separate workflows did not offer; the jobs of the task are then skipped.
   check:
-    if: "${{ (inputs.task == 'desktop-app' && (inputs.ref == '')) || (inputs.task == 'xunine' && (!contains(fromJSON('[\"probe\",\"upgrade\",\"check\",\"panel-env\",\"ws-bridge\",\"ws-check\",\"ws-rollback\"]'), (inputs.mode == 'default' && 'probe' || inputs.mode)))) || (inputs.task == 'license' && (!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)))) || (inputs.task == 'tag' && (inputs.tag == '' || inputs.sha == '' || inputs.confirm == '')) }}"
+    if: "${{ (inputs.task == 'desktop-app' && (inputs.ref == '')) || (inputs.task == 'xunine' && (!contains(fromJSON('[\"probe\",\"upgrade\",\"check\",\"panel-env\",\"ws-bridge\",\"ws-check\",\"ws-rollback\"]'), (inputs.mode == 'default' && 'probe' || inputs.mode)))) || (inputs.task == 'license' && (!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\",\"telegram\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)))) || (inputs.task == 'tag' && (inputs.tag == '' || inputs.sha == '' || inputs.confirm == '')) }}"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions: {}
@@ -1065,6 +1066,13 @@ jobs:
   #           previous binary is put back, the units are restarted and the run fails.
   #           (With task xunine the mode of the same name is another thing: it upgrades the
   #           rendezvous server.)
+  #   telegram: the shop's notices of new orders in the owner's Telegram chat. Builds and replaces
+  #           nothing: the installed remohop-teams must have `license telegram` (mode upgrade first).
+  #           That command finds the one chat that wrote to the bot in the last day (or takes
+  #           LICENSE_TELEGRAM_CHAT), sends it a test message and writes
+  #           /etc/remohop-license/shop-telegram.env (root 0600). A drop-in gives the file to
+  #           remohop-license-shop as its environment, so the unit file and its flags stay, and the
+  #           shop is restarted. If it does not come up, the settings from before are put back.
   #   check : the checks only: unit state, key and directory modes, healthz, a request without an
   #           Access token refused (403), loopback-only listener, the names of the flags each unit
   #           runs with and where the shop's /manage leads; and from outside, whether https://HOST
@@ -1077,6 +1085,8 @@ jobs:
   # Secrets: XUNINE_SSH_REMOHOP (SSH), TARGET_REPO_PAT (checkout of the private source, not
   # persisted), XUNINE_PANEL_CF_TEAM / XUNINE_PANEL_CF_AUD / XUNINE_PANEL_CF_EMAILS (the Access
   # application; XUNINE_LICENSE_CF_AUD, if set, replaces the AUD tag for an application of its own).
+  # Telegram: LICENSE_TELEGRAM_TOKEN (the bot's token from @BotFather) and, only when more than one
+  # chat has written to the bot, LICENSE_TELEGRAM_CHAT (the chat's ID).
   # Shop: STRIPE_WEBHOOK_SECRET and STRIPE_API_KEY (STRIPE_TEST_* with `test`),
   # LICENSE_CF_EMAIL_TOKEN (a Cloudflare API token with Email Sending Write; the mail goes through
   # Cloudflare Email Sending in the account `cf_account`), and LICENSE_NOTIFY (optional: an
@@ -1088,7 +1098,7 @@ jobs:
   # names of the flags, never a value.
 
   license:
-    if: "${{ inputs.task == 'license' && !(!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\"]'), (inputs.mode == 'default' && 'check' || inputs.mode))) }}"
+    if: "${{ inputs.task == 'license' && !(!contains(fromJSON('[\"check\",\"key\",\"panel\",\"shop\",\"upgrade\",\"telegram\"]'), (inputs.mode == 'default' && 'check' || inputs.mode))) }}"
     permissions: { contents: read }
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -1147,7 +1157,7 @@ jobs:
           echo '::error::SSH login failed'; exit 1
 
       - name: Checkout source
-        if: "${{ (inputs.mode == 'default' && 'check' || inputs.mode) != 'check' }}"
+        if: "${{ !contains(fromJSON('[\"check\",\"telegram\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)) }}"
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: readori/remohop-teams
@@ -1159,13 +1169,13 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        if: "${{ (inputs.mode == 'default' && 'check' || inputs.mode) != 'check' }}"
+        if: "${{ !contains(fromJSON('[\"check\",\"telegram\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)) }}"
         with:
           go-version-file: source/go.mod
           cache: false
 
       - name: Build remohop-teams for xunine
-        if: "${{ (inputs.mode == 'default' && 'check' || inputs.mode) != 'check' }}"
+        if: "${{ !contains(fromJSON('[\"check\",\"telegram\"]'), (inputs.mode == 'default' && 'check' || inputs.mode)) }}"
         working-directory: source
         run: |
           set -euo pipefail
@@ -1185,9 +1195,19 @@ jobs:
           S_API: ${{ inputs.test && secrets.STRIPE_TEST_API_KEY || secrets.STRIPE_API_KEY }}
           S_CFTOKEN: ${{ secrets.LICENSE_CF_EMAIL_TOKEN }}
           S_NOTIFY: ${{ secrets.LICENSE_NOTIFY || inputs.notify }}
+          T_TOKEN: ${{ inputs.mode == 'telegram' && secrets.LICENSE_TELEGRAM_TOKEN || '' }}
+          T_CHAT: ${{ inputs.mode == 'telegram' && secrets.LICENSE_TELEGRAM_CHAT || '' }}
         run: |
           set -euo pipefail
-          envfile=""; shopb=""
+          envfile=""; shopb=""; tgb=""
+          if [[ "$MODE" == telegram ]]; then
+            T_TOKEN=$(tr -d '[:space:]' <<<"$T_TOKEN"); T_CHAT=$(tr -d '[:space:]' <<<"$T_CHAT")
+            [[ -n "$T_TOKEN" ]] || { echo '::error::Missing secret LICENSE_TELEGRAM_TOKEN (the token @BotFather gave)'; exit 78; }
+            [[ "$T_TOKEN" =~ ^[0-9]{5,15}:[A-Za-z0-9_-]{30,80}$ ]] || { echo '::error::LICENSE_TELEGRAM_TOKEN does not look like a bot token'; exit 64; }
+            [[ -z "$T_CHAT" || "$T_CHAT" =~ ^-?[0-9]{1,20}$ ]] || { echo '::error::LICENSE_TELEGRAM_CHAT is not a chat ID'; exit 64; }
+            tgb=$(printf '%s\n%s\n' "$T_TOKEN" "$T_CHAT" | base64 -w0)
+            echo "::add-mask::$tgb"
+          fi
           if [[ "$MODE" == shop ]]; then
             [[ -n "$S_HOOK" && -n "$S_API" ]] || { echo '::error::Missing the Stripe secrets (STRIPE_WEBHOOK_SECRET / STRIPE_API_KEY, or STRIPE_TEST_* with test)'; exit 78; }
             [[ -n "$S_CFTOKEN" ]] || { echo '::error::Missing LICENSE_CF_EMAIL_TOKEN'; exit 78; }
@@ -1203,7 +1223,7 @@ jobs:
             echo "::add-mask::$envfile"
           fi
           timeout 600 ssh -F "$RUNNER_TEMP/ssh/config" -l "$SSH_U" target \
-            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' bash -s" <<'REMOTE'
+            "sudo -n env MODE='$MODE' PUBHOST='$PUBHOST' ENVB64='$envfile' SHOPB64='$shopb' TGB64='$tgb' SHOPHOST='$SHOPHOST' PRICE='$PRICE' FROM='$FROM' TESTMODE='$TESTMODE' CFACCOUNT='$CFACCOUNT' REPLYTO='$REPLYTO' bash -s" <<'REMOTE'
           set -euo pipefail
           U=remohop-license; E=/etc/remohop-license; D=/var/lib/remohop-license; K=$E/online.key; BIN=/usr/local/bin/remohop-teams
           UNIT=remohop-license-admin; PORT=8820
@@ -1266,6 +1286,12 @@ jobs:
             echo "listeners on 8650: $(ss -ltnH 'sport = :8650' | awk '{print $4}' | sort -u | tr '\n' ' ')"
             echo "flags of remohop-license-shop (names only): $(flagnames remohop-license-shop)"
             echo "/manage: $(manageshow "$(manageraw 8650)")"
+            echo "Telegram notices: $(tgstate)"
+          }
+          # Whether the running shop has the notices' settings (never their values).
+          tgstate() {
+            local pid; pid=$(systemctl show -p MainPID --value remohop-license-shop 2>/dev/null || true)
+            if [[ "${pid:-0}" != 0 ]] && [[ "$(tr '\0' '\n' < /proc/$pid/environ 2>/dev/null | grep -c '^REMOHOP_LICENSE_TELEGRAM_TOKEN=.')" == 1 ]]; then echo on; else echo off; fi
           }
           case "$MODE" in
             check)
@@ -1519,6 +1545,47 @@ jobs:
               [[ -z "$mbefore" ]] || echo "/manage, after: $(manageshow "$(manageraw 8650)")"
               checks; systemctl cat $SHOP >/dev/null 2>&1 && shopchecks || true
               ;;
+            telegram)
+              SHOP=remohop-license-shop; TE=$E/shop-telegram.env; DD=/etc/systemd/system/$SHOP.service.d; DROP=$DD/telegram.conf
+              [[ "$(systemctl is-active $SHOP 2>/dev/null || true)" == active ]] || { echo "the shop does not run: nothing changed"; exit 1; }
+              [[ "$($BIN license help)" == *"license telegram"* ]] || { echo "the installed remohop-teams ($($BIN version | head -1)) has no \"license telegram\": run mode upgrade first"; exit 1; }
+              umask 077; RD=$(mktemp -d); trap 'rm -rf "$RD"' EXIT
+              printf '%s' "$TGB64" | base64 -d > $RD/in
+              sed -n 1p $RD/in > $RD/token; chat=$(sed -n 2p $RD/in)
+              # It writes the file only after a test message has reached the chat.
+              $BIN license telegram --token-file $RD/token ${chat:+--chat "$chat"} --admin-url https://$PUBHOST --out $RD/new.env > $RD/out 2>&1 || {
+                echo "not set up, nothing changed: $(mask < $RD/out)"; exit 1; }
+              echo "the test message was sent"
+              [[ -f $TE ]] && cp -p $TE $RD/old.env
+              [[ -f $DROP ]] && cp -p $DROP $RD/old.conf
+              before=$(flagnames $SHOP)
+              install -m 0600 -o root -g root $RD/new.env $TE
+              install -d -m 0755 $DD
+              printf '[Service]\nEnvironmentFile=%s\n' "$TE" > $RD/new.conf
+              install -m 0644 -o root -g root $RD/new.conf $DROP
+              up() {
+                local i pid
+                for i in $(seq 1 20); do
+                  [[ "$(systemctl is-active $SHOP || true)" == active && "$(curl -s --max-time 2 http://127.0.0.1:8650/healthz || true)" == ok ]] && break
+                  sleep 0.5
+                done
+                pid=$(systemctl show -p MainPID --value $SHOP); sleep 5
+                [[ "$pid" != 0 && "$pid" == "$(systemctl show -p MainPID --value $SHOP)" && "$(curl -s --max-time 2 http://127.0.0.1:8650/healthz || true)" == ok ]]
+              }
+              t0=$(date '+%Y-%m-%d %H:%M:%S')
+              systemctl daemon-reload; systemctl restart $SHOP || true
+              if ! up || [[ "$(tgstate)" != on || "$(flagnames $SHOP)" != "$before" ]]; then
+                echo "the shop did not come up with the notices. What it said (masked):"
+                journalctl -u $SHOP --since "$t0" --no-pager -o cat | wrong
+                if [[ -f $RD/old.env ]]; then cp -p $RD/old.env $TE; else rm -f $TE; fi
+                if [[ -f $RD/old.conf ]]; then cp -p $RD/old.conf $DROP; else rm -f $DROP; fi
+                systemctl daemon-reload; systemctl restart $SHOP || true
+                if up; then echo "the settings from before are back and the shop runs"; else echo "::error::the shop is not up: look at the machine"; fi
+                exit 1
+              fi
+              echo "$TE: $(stat -c '%U %a' $TE)"
+              shopchecks
+              ;;
           esac
           REMOTE
 
@@ -1526,7 +1593,7 @@ jobs:
         if: "${{ (inputs.mode == 'default' && 'check' || inputs.mode) != 'key' }}"
         run: |
           set -uo pipefail
-          if [[ "$MODE" == shop || "$MODE" == check || "$MODE" == upgrade ]]; then
+          if [[ "$MODE" == shop || "$MODE" == check || "$MODE" == upgrade || "$MODE" == telegram ]]; then
             echo "https://$SHOPHOST/healthz: $(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$SHOPHOST/healthz" || true) (200: the shop answers; 530/502/404: no tunnel route yet)"
           fi
           code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "https://$PUBHOST/" || true)
