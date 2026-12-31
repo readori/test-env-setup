@@ -452,3 +452,17 @@ jobs:
               print("::error::" + "; ".join(problems))
               sys.exit(1)
           PY
+
+      # Last, as it covers the screen: what a host captures while the screen saver runs.
+      - name: Screen saver (TestMacScreenSaver)
+        if: always() && env.REMOHOP_BIN != ''
+        run: |
+          set +e -o pipefail
+          T="$RUNNER_TEMP/e2e/desktop.test"
+          "$T" -test.list '^TestMacScreenSaver$' | grep -q '^TestMacScreenSaver$' || { echo 'not on this ref'; exit 0; }
+          LOG="$RUNNER_TEMP/e2e/saver-test.log"
+          REMOHOP_DESKTOP_E2E=1 "$T" -test.v -test.count=1 -test.timeout=6m -test.run '^TestMacScreenSaver$' > "$LOG" 2>&1
+          st=$?
+          cut -c1-1000 "$LOG" | tail -n 80
+          grep -q -- '--- PASS: TestMacScreenSaver ' "$LOG" || { echo '::error::TestMacScreenSaver did not pass.'; st=1; }
+          exit "$st"
