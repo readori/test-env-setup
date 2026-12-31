@@ -466,3 +466,49 @@ jobs:
           cut -c1-1000 "$LOG" | tail -n 80
           grep -q -- '--- PASS: TestMacScreenSaver ' "$LOG" || { echo '::error::TestMacScreenSaver did not pass.'; st=1; }
           exit "$st"
+
+      # A background host goes on running after the app it belongs to was replaced by an
+      # update. Can it still capture? A launch agent in a signed app bundle (a certificate made
+      # for this run, a grant with its code requirement, as System Settings writes it) replaces
+      # its own bundle, as the updater does.
+      - name: Host whose app was replaced (TestMacReplacedApp)
+        if: always() && env.REMOHOP_BIN != ''
+        run: |
+          set +e -o pipefail
+          T="$RUNNER_TEMP/e2e/desktop.test"
+          "$T" -test.list '^TestMacReplacedApp$' | grep -q '^TestMacReplacedApp$' || { echo 'not on this ref'; exit 0; }
+          W="$RUNNER_TEMP/replaced"; mkdir -p "$W/next"; cd "$W" || exit 1
+          ID=com.remohop.e2e.replaced; KC="$W/e2e.keychain-db"; KP="$(openssl rand -hex 12)"; echo "::add-mask::$KP"
+          openssl req -x509 -newkey rsa:2048 -nodes -keyout k.pem -out c.pem -days 2 -subj '/CN=RemoHop E2E' \
+            -addext 'extendedKeyUsage=critical,codeSigning' -addext 'keyUsage=critical,digitalSignature' 2>/dev/null
+          openssl pkcs12 -export -legacy -inkey k.pem -in c.pem -out i.p12 -passout "pass:$KP" 2>/dev/null \
+            || openssl pkcs12 -export -inkey k.pem -in c.pem -out i.p12 -passout "pass:$KP"
+          security create-keychain -p "$KP" "$KC" && security unlock-keychain -p "$KP" "$KC"
+          security import i.p12 -k "$KC" -P "$KP" -T /usr/bin/codesign >/dev/null
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KP" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain c.pem || echo 'the certificate is not trusted'
+          HASH="$(openssl x509 -in c.pem -noout -fingerprint -sha1 | cut -d= -f2 | tr -d ':')"
+          for v in 1 2; do
+            [[ $v == 1 ]] && A="$W/Probe.app" || A="$W/next/Probe.app"
+            mkdir -p "$A/Contents/MacOS" && cp "$T" "$A/Contents/MacOS/probe"
+            printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>CFBundleIdentifier</key><string>%s</string><key>CFBundleExecutable</key><string>probe</string><key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>%s</string></dict></plist>\n' "$ID" "$v" > "$A/Contents/Info.plist"
+            codesign --force --keychain "$KC" -s "$HASH" "$A" && codesign --verify "$A" && echo "bundle $v signed"
+          done
+          REQ="$(codesign -d -r- "$W/Probe.app" 2>/dev/null | sed -n 's/^designated => //p')"
+          echo "requirement: $(sed -E 's/H"[0-9a-f]+"/H"..."/' <<<"$REQ")"
+          csreq "-r=$REQ" -b r.bin && HEX="$(xxd -p r.bin | tr -d '\n')"
+          DB="/Library/Application Support/com.apple.TCC/TCC.db"
+          sudo sqlite3 "$DB" "
+            CREATE TEMP TABLE t AS SELECT * FROM access WHERE auth_value = 2 AND service = 'kTCCServiceScreenCapture' LIMIT 1;
+            UPDATE t SET client = '$ID', client_type = 0, csreq = X'$HEX', indirect_object_identifier_type = 0, indirect_object_identifier = 'UNUSED', indirect_object_code_identity = NULL;
+            INSERT OR REPLACE INTO access SELECT * FROM t;
+            SELECT service, client, auth_value, length(csreq) FROM access WHERE client = '$ID';"
+          FF="$(dirname "$(command -v ffmpeg)")"
+          P="$W/$ID.plist"
+          printf '<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>Label</key><string>%s</string><key>ProgramArguments</key><array><string>%s</string><string>-test.v</string><string>-test.timeout=5m</string><string>-test.run</string><string>^TestMacReplacedApp$</string></array><key>EnvironmentVariables</key><dict><key>PATH</key><string>%s:/usr/bin:/bin:/usr/sbin:/sbin</string><key>REMOHOP_REPLACE_WITH</key><string>%s</string></dict><key>RunAtLoad</key><true/><key>StandardOutPath</key><string>%s</string><key>StandardErrorPath</key><string>%s</string></dict></plist>\n' \
+            "$ID" "$W/Probe.app/Contents/MacOS/probe" "$FF" "$W/next/Probe.app" "$W/log" "$W/log" > "$P"
+          launchctl bootstrap "gui/$(id -u)" "$P" || { echo '::error::cannot start the launch agent'; exit 1; }
+          for _ in $(seq 1 240); do grep -qE '^(PASS|FAIL|panic)' "$W/log" 2>/dev/null && break; sleep 1; done
+          cut -c1-700 "$W/log" | tail -n 60
+          grep -q -- '--- PASS: TestMacReplacedApp ' "$W/log"
