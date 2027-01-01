@@ -1469,6 +1469,17 @@ jobs:
               say "$(A="$a" jq -r '"timetable_\(env.A | ascii_downcase)=flights \(.data.feed.count // 0), made \(.data.feed.at // "never")"' "$RUNNER_TEMP/body" 2>/dev/null || echo "timetable_${a,,}=unreadable")"
             else say "timetable_${a,,}=not served ($c)"; fi
           done
+          # Told, not required: what the server has measured of the holidays, totals of a day only.
+          for a in LAX ATL; do
+            c="$(code "/api/v1/airports/$a/forecast?days=7")"
+            if [[ "$c" == 200 ]]; then
+              say "holidays_${a,,}=$(jq -r '[.data.holidays[]? | "\(.id) \(.localDate) " + (if .measuredOn then "arrivals \(.arrivals) usual \(.usualArrivals) on \(.measuredOn)" else "no record" end)] | join("; ")' "$RUNNER_TEMP/body" 2>/dev/null || echo unreadable)"
+              say "days_${a,,}=$(jq -r '[.data.days[] | "\(.localDate) \(.basis) \(.arrivals)" + (if .holiday then " \(.holiday)" else "" end)] | join("; ")' "$RUNNER_TEMP/body" 2>/dev/null || echo unreadable)"
+            else say "holidays_${a,,}=not served ($c)"; fi
+          done
+          # A token that is none is turned away before anything is sent on.
+          c="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 -X POST -H "X-AirTrack-Preview: $key" -H 'Content-Type: application/json' --data '{"token":"none","sandbox":false,"lang":"en"}' "$SITE_URL/api/v1/drive-card" || echo 000)"
+          say "drive_card_bad_token=$c"
           if [[ "${DEPLOYED:-no}" == yes ]]; then
             v=''
             for i in 1 2 3 4 5 6; do code /api/v1/airports/LAX/health > /dev/null; v="$(jq -r '.data.version // empty' "$RUNNER_TEMP/body" 2>/dev/null)"; [[ "$v" == "$SOURCE_SHA" ]] && break; sleep 10; done
