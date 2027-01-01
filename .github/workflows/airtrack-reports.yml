@@ -1,6 +1,7 @@
 name: AirTrack camera reports
 # The owner asks for the drivers' reports about cameras to be checked. Reads the open ones, encrypted for the one who asked
 # (this repository is public: no place in a log), or writes down what was decided: "id:accepted" or "id:rejected".
+# With `days`, it prints instead how many flights each of the last days had at an airport: totals, no flight.
 on:
   workflow_dispatch:
     inputs:
@@ -14,6 +15,14 @@ on:
         type: string
       note:
         description: "Why, for the owner's panel; a note that is there already stays."
+        required: false
+        type: string
+      days:
+        description: "Instead of the reports: flights per ended day for this many days, as totals (no flight is named)."
+        required: false
+        type: string
+      airports:
+        description: "Airports of those totals, by commas. Empty = LAX."
         required: false
         type: string
 permissions: {}
@@ -51,6 +60,22 @@ jobs:
               && jq -e '.success == true' "$out" > /dev/null \
               || { jq -r '.errors[]?.code | "code: \(.)"' "$out" 2>/dev/null || true; echo '::error::query failed'; exit 1; }
           }
+          DAYS="$(input days)"; AIRPORTS="$(input airports)"
+          if [[ -n "$DAYS" ]]; then
+            [[ "$DAYS" =~ ^[0-9]{1,2}$ ]] && (( 10#$DAYS >= 1 && 10#$DAYS <= 60 )) || { echo '::error::days is 1 to 60'; exit 64; }
+            [[ "${AIRPORTS:=LAX}" =~ ^[A-Z]{3}(,[A-Z]{3}){0,11}$ ]] || { echo '::error::airports are codes by commas'; exit 64; }
+            since="$(date -u -d "-$((10#$DAYS + 1)) days" +%F)"
+            for a in ${AIRPORTS//,/ }; do
+              q t.json "SELECT local_date AS d, SUM(direction = 'arrival') AS arr, SUM(direction = 'departure') AS dep,
+                SUM(direction = 'arrival' AND state = 'cancelled') AS cancelled,
+                COALESCE(SUM(CASE WHEN direction = 'arrival' THEN people END), 0) AS people
+                FROM flight_outcomes INDEXED BY idx_flight_outcomes_day
+                WHERE airport = ?1 AND direction IN ('arrival', 'departure') AND local_date >= ?2
+                GROUP BY local_date ORDER BY local_date" "$a" "$since"
+              jq -r --arg a "$a" '.result[0].results[] | "\($a) \(.d) arrivals \(.arr) departures \(.dep) arrivals cancelled \(.cancelled) people out \(.people)"' t.json
+            done
+            exit 0
+          fi
           if [[ -n "$DECIDE" ]]; then
             [[ "$DECIDE" =~ ^[0-9]+:(accepted|rejected)(,[0-9]+:(accepted|rejected))*$ ]] || { echo '::error::decide is not id:accepted,id:rejected'; exit 64; }
             (( ${#NOTE} <= 200 )) || { echo '::error::the note is too long'; exit 64; }
