@@ -78,6 +78,8 @@ jobs:
             install -D -m 644 "source/site/$f" "$out/public/$f"
           done
           if grep -rniE '<(script|iframe|object|embed)\b|\son[a-z]+=' "$out/public" > /dev/null; then echo '::error::A page contains a script or an embed.'; exit 1; fi
+          # no-transform: Cloudflare must not rewrite the pages (e-mail obfuscation would add a script). Applies to this host only.
+          printf '/*\n  Cache-Control: public, max-age=300, no-transform\n' > "$out/public/_headers"
           cat > "$out/wrangler.json" <<'JSON'
           {
             "name": "lunatv-site",
@@ -113,18 +115,20 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/lunatv/public"
-          same() { curl -fsS --max-time 15 -D "$RUNNER_TEMP/h" -o "$RUNNER_TEMP/b" "$SITE_URL$1" 2>/dev/null && cmp -s "$RUNNER_TEMP/b" "$2"; }
-          for i in $(seq 1 30); do
+          # DNS over HTTPS: the runner's own resolver can remember for 30 minutes that a new name did not exist.
+          get() { curl --doh-url https://cloudflare-dns.com/dns-query -s --max-time 15 "$@"; }
+          same() { get -f -D "$RUNNER_TEMP/h" -o "$RUNNER_TEMP/b" "$SITE_URL$1" && cmp -s "$RUNNER_TEMP/b" "$2"; }
+          for i in $(seq 1 12); do
             if same / index.html && same /privacy/ privacy/index.html && same /style.css style.css; then ok=1; break; fi
             sleep 10
           done
-          [[ "${ok:-}" == 1 ]] || { echo '::error::The live site does not serve these files yet.'; exit 1; }
+          [[ "${ok:-}" == 1 ]] || { echo "::error::The live site does not serve these files yet (HTTP $(get -o /dev/null -w '%{http_code}, curl %{exitcode}' "$SITE_URL/" || true))."; exit 1; }
           for p in / /privacy/ /style.css; do
             same "$p" "$(case $p in /) echo index.html;; /privacy/) echo privacy/index.html;; *) echo style.css;; esac)"
             if grep -qi '^set-cookie:' "$RUNNER_TEMP/h"; then echo "::error::$p sets a cookie."; exit 1; fi
           done
-          for p in /.git/config /.git/HEAD /README.md /AGENTS.md /wrangler.json; do
-            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL$p")"
+          for p in /.git/config /.git/HEAD /README.md /AGENTS.md /wrangler.json /_headers; do
+            code="$(get -o /dev/null -w '%{http_code}' "$SITE_URL$p")"
             [[ "$code" == 404 ]] || { echo "::error::$p answers HTTP $code."; exit 1; }
           done
           echo 'live site: OK (same bytes, no cookies, nothing else served)'
