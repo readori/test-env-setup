@@ -25,7 +25,7 @@ on:
         required: true
         type: string
   push:
-    branches: [main, claude/adoring-mayer-y1mcds]
+    branches: [main]
     paths: ['ci-requests/cyberscan-macos.env']
 
 permissions:
