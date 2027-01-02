@@ -1,0 +1,180 @@
+# LunaTV / MediaFlow (private, readori/lunatv): checks and builds of every client. Nothing is signed, deployed or released here.
+#
+#   shared  : ubuntu. Generated files are up to date, string tables, the fault server's own tests.
+#   apple   : the newest Xcode 27. core = Swift tests; ios = iPhone, iPad and CarPlay simulator build and tests;
+#             mac = Mac build and tests. All through apple/build.sh of the source.
+#   windows : windows-latest. Types, tests, the installer is built and the built app is started once.
+#
+# Parts whose files do not exist yet in the source are skipped with a notice.
+#
+# Triggers: workflow_dispatch, or a push that changes ci-requests/lunatv.env (REF=<full commit SHA>). The request file is
+# parsed with strict patterns, never executed. Never pull_request.
+#
+# Safety rules (public repo, public logs): only GitHub-owned actions, pinned; TARGET_REPO_PAT is used only by the checkout step
+# and not persisted; raw logs stay on the runner, the public log gets file:line and the message (tools/ci-summary.mjs of the
+# source). Screenshots leave only as an artifact encrypted to SHOTS_KEY (RSA public key, PEM, base64 on one line); no key, no
+# artifact. The installer is not uploaded.
+name: LunaTV
+
+run-name: LunaTV · ${{ github.event_name == 'push' && 'request (ci-requests/lunatv.env)' || inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Full commit SHA of readori/lunatv'
+        required: true
+        type: string
+      shots_key:
+        description: 'RSA public key (PEM, base64 on one line) to encrypt screenshots to. Empty = no artifact.'
+        required: false
+        type: string
+        default: ''
+  push:
+    branches: [main, 'claude/vibrant-ptolemy-5qqfdq']
+    paths: ['ci-requests/lunatv.env']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lunatv-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  shared:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.request.outputs.ref }}
+      shots_key: ${{ steps.request.outputs.shots_key }}
+      apple: ${{ steps.parts.outputs.apple }}
+      windows: ${{ steps.parts.outputs.windows }}
+    steps:
+      - name: Read the request
+        id: request
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          INPUT_KEY: ${{ inputs.shots_key }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/lunatv.env
+        run: |
+          set -euo pipefail
+          REF="$INPUT_REF"; KEY="$INPUT_KEY"
+          if [[ -z "$REF" ]]; then
+            curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" -o "$RUNNER_TEMP/request"
+            REF="$(sed -n 's/^REF=//p' "$RUNNER_TEMP/request" | head -n 1 | tr -d '\r')"
+            KEY="$(sed -n 's/^SHOTS_KEY=//p' "$RUNNER_TEMP/request" | head -n 1 | tr -d '\r')"
+          fi
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full commit SHA.'; exit 64; }
+          [[ -z "$KEY" || "$KEY" =~ ^[A-Za-z0-9+/=]{100,4000}$ ]] || { echo '::error::SHOTS_KEY is not base64.'; exit 64; }
+          { echo "ref=$REF"; echo "shots_key=$KEY"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/lunatv
+          ref: ${{ steps.request.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+      - name: Which parts exist
+        id: parts
+        run: |
+          [[ -f apple/build.sh ]] && echo 'apple=yes' >> "$GITHUB_OUTPUT" || echo '::notice::No Apple part in this commit yet.'
+          [[ -f desktop/package-lock.json ]] && echo 'windows=yes' >> "$GITHUB_OUTPUT" || echo '::notice::No Windows part in this commit yet.'
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Tokens, strings, fault server
+        run: |
+          node tools/tokens.mjs --check && node tools/strings.mjs --check
+          node --test tools/media/server.test.mjs > "$RUNNER_TEMP/log.txt" 2>&1 || { grep -E '^not ok' "$RUNNER_TEMP/log.txt" | cut -c1-200; exit 1; }
+
+  apple:
+    needs: shared
+    if: needs.shared.outputs.apple == 'yes'
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [core, ios, mac]
+    runs-on: xcode-27
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/lunatv
+          ref: ${{ needs.shared.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+      - name: Xcode
+        run: |
+          APP="$(ls -d /Applications/Xcode*27*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1)"
+          [[ -n "$APP" ]] && sudo xcode-select -s "$APP" || true
+          xcodebuild -version
+      - name: Build and test
+        env:
+          SHOTS_DIR: ${{ runner.temp }}/shots
+        run: |
+          mkdir -p "$SHOTS_DIR"
+          bash apple/build.sh ${{ matrix.part }} > "$RUNNER_TEMP/log.txt" 2>&1
+      - name: Findings
+        if: always()
+        run: node tools/ci-summary.mjs "$RUNNER_TEMP/log.txt"
+      - name: Encrypt the screenshots
+        id: shots
+        if: always() && needs.shared.outputs.shots_key != ''
+        env:
+          SHOTS_KEY: ${{ needs.shared.outputs.shots_key }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          [[ -n "$(ls -A shots 2>/dev/null)" ]] || { echo 'No screenshots.'; exit 0; }
+          umask 077
+          printf '%s' "$SHOTS_KEY" | openssl base64 -d -A > key.pem
+          openssl rand -hex 32 > pass
+          tar czf shots.tgz shots
+          mkdir -p sealed
+          openssl enc -aes-256-cbc -pbkdf2 -salt -in shots.tgz -out sealed/shots.enc -pass file:pass
+          openssl pkeyutl -encrypt -pubin -inkey key.pem -pkeyopt rsa_padding_mode:oaep -in pass -out sealed/pass.enc
+          rm -f pass shots.tgz
+          echo 'sealed=yes' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always() && steps.shots.outputs.sealed == 'yes'
+        with:
+          name: shots-${{ matrix.part }}
+          path: ${{ runner.temp }}/sealed
+          retention-days: 3
+
+  windows:
+    needs: shared
+    if: needs.shared.outputs.windows == 'yes'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/lunatv
+          ref: ${{ needs.shared.outputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Types, tests, installer
+        working-directory: desktop
+        run: |
+          { npm ci && npm run typecheck && npm test && npm run build && npx electron-builder --win nsis zip --x64 --publish never; } > "$RUNNER_TEMP/log.txt" 2>&1
+      - name: The built app starts
+        working-directory: desktop
+        run: |
+          set -euo pipefail
+          EXE="$(ls release/win-unpacked/*.exe | head -n 1)"
+          "$EXE" > "$RUNNER_TEMP/run.txt" 2>&1 & PID=$!
+          sleep 15
+          kill -0 "$PID" 2>/dev/null && echo '== still running after 15 s' || { echo '::error::The built app ended by itself.'; exit 1; }
+          taskkill //F //IM "$(basename "$EXE")" >/dev/null 2>&1 || true
+          ls -l release/*.exe release/*.zip | awk '{print $5}'
+      - name: Findings
+        if: always()
+        run: node tools/ci-summary.mjs "$RUNNER_TEMP/log.txt"
