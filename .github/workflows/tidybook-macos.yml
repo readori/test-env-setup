@@ -122,6 +122,16 @@ jobs:
           shot zh-Hant dark upkeep
           shot en dark clean
           shot en light overview 10
+          # The sheet under the menu bar item, and the app living on without its window.
+          if [[ -f "$app/Contents/Resources/web/mini.html" ]]; then
+            printf '{"language":"zh-Hans","appearance":"light","welcomed":true}' > "$support/settings.json"
+            open "$app" --args -page overview -panel yes; sleep 12
+            screencapture -x screens/zh-Hans-menubar.png || true
+            osascript -e 'tell application "System Events" to tell process "Tidybook" to click button 1 of window 1' > /dev/null 2>&1 || echo 'the window could not be closed by script'
+            sleep 3; screencapture -x screens/zh-Hans-menubar-alone.png || true
+            pgrep -x Tidybook > /dev/null || { echo '::error::closing the window ended the app.'; exit 1; }
+            pkill -x Tidybook; sleep 2
+          fi
           # The password window, as sudo would start it. Nobody answers, so it prints nothing.
           if [[ -x "$app/Contents/Resources/shims/askpass" ]]; then
             "$app/Contents/Resources/shims/askpass" > asked.txt & sleep 5
