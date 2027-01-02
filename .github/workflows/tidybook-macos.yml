@@ -107,15 +107,17 @@ jobs:
           support="$HOME/Library/Application Support/Tidybook"
           mkdir -p screens "$support"
           shot() { # language appearance page
-            printf '{"language":"%s","appearance":"%s"}' "$1" "$2" > "$support/settings.json"
+            printf '{"language":"%s","appearance":"%s","welcomed":%s}' "$1" "$2" "${5:-true}" > "$support/settings.json"
             open "$app" --args -page "$3" || { echo '::error::it did not open.'; exit 1; }
             sleep "${4:-7}"
             pgrep -x Tidybook > /dev/null || { echo "::error::the app is not running ($1 $3)."; exit 1; }
-            screencapture -x "screens/$1-$2-$3.png" || echo '::warning::no screenshot'
+            screencapture -x "screens/$1-$2-$3${5:+-first}.png" || echo '::warning::no screenshot'
             pkill -x Tidybook; sleep 2
           }
           shot zh-Hans light overview 14
           shot zh-Hans light clean
+          shot zh-Hans light overview 7 false
+          shot en dark overview 7 false
           shot zh-Hant light settings
           shot zh-Hant dark upkeep
           shot en dark clean
