@@ -122,6 +122,13 @@ jobs:
           shot zh-Hant dark upkeep
           shot en dark clean
           shot en light overview 10
+          # The password window, as sudo would start it. Nobody answers, so it prints nothing.
+          if [[ -x "$app/Contents/Resources/shims/askpass" ]]; then
+            "$app/Contents/Resources/shims/askpass" > asked.txt & sleep 5
+            screencapture -x screens/zh-Hans-password.png || true
+            pkill -f -- --askpass || echo '::error::the password window did not open.'
+            [[ ! -s asked.txt ]] || { echo '::error::it answered by itself.'; exit 1; }
+          fi
           ls "$HOME/Library/Logs/DiagnosticReports" | grep -i tidybook && { echo '::error::it crashed.'; exit 1; } || true
       - if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -153,6 +160,7 @@ jobs:
         run: |
           swift build --package-path desktop --product tidybook-devhost
           make build
+          [[ ! -f desktop/tools/build-trash.sh ]] || bash desktop/tools/build-trash.sh bin/trash-go
       - name: Use the real engine
         env:
           TIDYBOOK_DISPOSABLE_MAC: '1'
