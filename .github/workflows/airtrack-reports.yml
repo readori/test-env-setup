@@ -21,6 +21,10 @@ on:
         description: "Instead of the reports: flights per ended day for this many days, as totals (no flight is named)."
         required: false
         type: string
+      measure:
+        description: "With days: instead how near the expected gate times of those days were, as totals per airport."
+        required: false
+        type: boolean
       airports:
         description: "Airports of those totals, by commas. Empty = LAX."
         required: false
@@ -65,6 +69,22 @@ jobs:
             [[ "$DAYS" =~ ^[0-9]{1,2}$ ]] && (( 10#$DAYS >= 1 && 10#$DAYS <= 60 )) || { echo '::error::days is 1 to 60'; exit 64; }
             [[ "${AIRPORTS:=LAX}" =~ ^[A-Z]{3}(,[A-Z]{3}){0,11}$ ]] || { echo '::error::airports are codes by commas'; exit 64; }
             since="$(date -u -d "-$((10#$DAYS + 1)) days" +%F)"
+            if [[ "$(input measure)" == true ]]; then
+              for a in ${AIRPORTS//,/ }; do
+                # The error is kept in minutes for each lead before the gate; only how many were near is printed.
+                q t.json "SELECT j.key AS lead, COUNT(*) AS n, SUM(ABS(j.value) <= 5) AS w5, SUM(ABS(j.value) <= 10) AS w10,
+                  ROUND(AVG(ABS(j.value)), 1) AS mean, ROUND(AVG(j.value), 1) AS bias
+                  FROM flight_outcomes INDEXED BY idx_flight_outcomes_day, json_each(flight_outcomes.leads) AS j
+                  WHERE airport = ?1 AND direction = 'arrival' AND local_date >= ?2 AND state = 'done'
+                  GROUP BY j.key ORDER BY CAST(j.key AS INTEGER)" "$a" "$since"
+                jq -r --arg a "$a" '.result[0].results[] | "\($a) \(.lead) min before: n \(.n) within5 \(.w5) within10 \(.w10) mean \(.mean) bias \(.bias)"' t.json
+                q t.json "SELECT COUNT(*) AS n, SUM(state = 'done') AS done, SUM(state = 'done' AND plan_origin = 'plan' AND delay_min IS NOT NULL) AS rated,
+                  COUNT(DISTINCT local_date) AS days FROM flight_outcomes INDEXED BY idx_flight_outcomes_day
+                  WHERE airport = ?1 AND direction = 'arrival' AND local_date >= ?2" "$a" "$since"
+                jq -r --arg a "$a" '.result[0].results[] | "\($a) arrivals \(.n) ended \(.done) rated \(.rated) days \(.days)"' t.json
+              done
+              exit 0
+            fi
             for a in ${AIRPORTS//,/ }; do
               q t.json "SELECT local_date AS d, SUM(direction = 'arrival') AS arr, SUM(direction = 'departure') AS dep,
                 SUM(direction = 'arrival' AND state = 'cancelled') AS cancelled,
