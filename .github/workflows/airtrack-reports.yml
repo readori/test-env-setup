@@ -82,6 +82,15 @@ jobs:
                   COUNT(DISTINCT local_date) AS days FROM flight_outcomes INDEXED BY idx_flight_outcomes_day
                   WHERE airport = ?1 AND direction = 'arrival' AND local_date >= ?2" "$a" "$since"
                 jq -r --arg a "$a" '.result[0].results[] | "\($a) arrivals \(.n) ended \(.done) rated \(.rated) days \(.days)"' t.json
+                # Would taking the usual error off help? It is learnt from the days before the last three and tried on the last three.
+                cut="$(date -u -d '-3 days' +%F)"
+                q t.json "WITH x AS (SELECT j.key AS lead, j.value AS e, local_date >= ?3 AS late, COALESCE(actual_source, 'none') AS src
+                    FROM flight_outcomes INDEXED BY idx_flight_outcomes_day, json_each(flight_outcomes.leads) AS j
+                    WHERE airport = ?1 AND direction = 'arrival' AND local_date >= ?2 AND state = 'done' AND j.key IN ('60', '120')),
+                  b AS (SELECT lead, src, ROUND(AVG(e)) AS off FROM x WHERE late = 0 AND ABS(e) <= 60 GROUP BY lead, src)
+                  SELECT x.lead, x.src, b.off, COUNT(*) AS n, SUM(ABS(e) <= 10) AS before, SUM(ABS(e - b.off) <= 10) AS after
+                  FROM x JOIN b ON b.lead = x.lead AND b.src = x.src WHERE late = 1 GROUP BY x.lead, x.src" "$a" "$since" "$cut"
+                jq -r --arg a "$a" '.result[0].results[] | "\($a) trial \(.lead) min, end by \(.src): off \(.off) n \(.n) within10 before \(.before) after \(.after)"' t.json
               done
               exit 0
             fi
