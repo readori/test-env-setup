@@ -66,6 +66,10 @@ jobs:
         run: node desktop/tests/lint.mjs
       - name: Engine tests
         run: swift test --package-path desktop
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - name: Build the app
         run: |
           go version
@@ -120,6 +124,10 @@ jobs:
           repository: readori/Mole
           ref: ${{ needs.request.outputs.ref }}
           persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
       - name: Build the command line host and the engine
         run: |
           swift build --package-path desktop --product tidybook-devhost
