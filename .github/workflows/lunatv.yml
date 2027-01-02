@@ -96,6 +96,8 @@ jobs:
     if: needs.shared.outputs.apple == 'yes'
     strategy:
       fail-fast: false
+      # One at a time: these machines are few, and a job that waits 15 minutes for one is cancelled.
+      max-parallel: 1
       matrix:
         part: [core, ios, mac]
     runs-on: xcode-27
