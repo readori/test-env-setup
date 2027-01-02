@@ -1,0 +1,130 @@
+# lunatv site: publish the three static files in site/ of the private readori/lunatv as the Worker "lunatv-site"
+# (static assets only, no code) on https://lunatv.readori.com.
+#
+# To update: run this workflow with the full commit SHA that holds the new site/. publish=false only checks.
+#
+# Safety rules (public repo, public logs): workflow_dispatch only; actions pinned to commit SHAs; wrangler pinned to an
+# exact version; only site/ is checked out and only the listed files are uploaded, so nothing else of the private
+# repository can be served; TARGET_REPO_PAT only in checkout, not persisted; Cloudflare secrets only on the deploy step.
+name: lunatv site
+
+run-name: lunatv site · ${{ inputs.ref }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Full commit SHA of readori/lunatv'
+        required: true
+        type: string
+      publish:
+        description: 'Publish after the checks (off: checks only)'
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lunatv-site
+  cancel-in-progress: false
+
+env:
+  SITE_URL: https://lunatv.readori.com
+  FILES: index.html privacy/index.html style.css
+  WRANGLER_VERSION: 4.151.3
+  WRANGLER_SEND_METRICS: 'false'
+
+jobs:
+  site:
+    name: Check and publish the site
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: The ref must be a full commit SHA
+        env:
+          REF: ${{ inputs.ref }}
+        run: '[[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Give the full 40-character commit SHA."; exit 1; }'
+
+      - name: Checkout site/ only
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/lunatv
+          ref: ${{ inputs.ref }}
+          token: ${{ secrets.TARGET_REPO_PAT }}
+          path: source
+          sparse-checkout: site
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Gate - exactly the listed files, no scripts
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lunatv"; mkdir -p "$out/public"
+          found="$(cd source/site && find . -mindepth 1 ! -type d -printf '%P\n' | sort | xargs)"
+          [[ "$found" == "$(printf '%s\n' $FILES | sort | xargs)" ]] || { echo '::error::site/ does not hold exactly the listed files.'; exit 1; }
+          for f in $FILES; do
+            [[ -f "source/site/$f" && ! -L "source/site/$f" ]] || { echo "::error::$f is not a plain file."; exit 1; }
+            install -D -m 644 "source/site/$f" "$out/public/$f"
+          done
+          if grep -rniE '<(script|iframe|object|embed)\b|\son[a-z]+=' "$out/public" > /dev/null; then echo '::error::A page contains a script or an embed.'; exit 1; fi
+          cat > "$out/wrangler.json" <<'JSON'
+          {
+            "name": "lunatv-site",
+            "compatibility_date": "2026-10-01",
+            "workers_dev": false,
+            "preview_urls": false,
+            "routes": [{ "pattern": "lunatv.readori.com", "custom_domain": true }],
+            "assets": { "directory": "./public", "html_handling": "auto-trailing-slash", "not_found_handling": "none" }
+          }
+          JSON
+          (cd "$out/public" && sha256sum $FILES)
+          cd "$out"; log="$RUNNER_TEMP/dry-run.log"
+          npx --yes "wrangler@${WRANGLER_VERSION}" deploy --dry-run > "$log" 2>&1 || {
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20; exit 1; }
+          echo 'wrangler dry-run: PASS'
+
+      - name: Deploy
+        if: inputs.publish
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CLOUDFLARE_API_TOKEN" && -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo '::error::Missing Cloudflare credentials.'; exit 78; }
+          echo "::add-mask::$CLOUDFLARE_ACCOUNT_ID"
+          cd "$RUNNER_TEMP/lunatv"; log="$RUNNER_TEMP/deploy.log"
+          npx --yes "wrangler@${WRANGLER_VERSION}" deploy > "$log" 2>&1 || {
+            { grep -oE '\[ERROR\]|ERR_[A-Z_]+|code: [0-9]+' "$log" || echo 'no error code found'; } | sort | uniq -c | head -20; exit 1; }
+          echo 'deploy: OK'
+
+      - name: Check the live site
+        if: inputs.publish
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/lunatv/public"
+          same() { curl -fsS --max-time 15 -D "$RUNNER_TEMP/h" -o "$RUNNER_TEMP/b" "$SITE_URL$1" 2>/dev/null && cmp -s "$RUNNER_TEMP/b" "$2"; }
+          for i in $(seq 1 30); do
+            if same / index.html && same /privacy/ privacy/index.html && same /style.css style.css; then ok=1; break; fi
+            sleep 10
+          done
+          [[ "${ok:-}" == 1 ]] || { echo '::error::The live site does not serve these files yet.'; exit 1; }
+          for p in / /privacy/ /style.css; do
+            same "$p" "$(case $p in /) echo index.html;; /privacy/) echo privacy/index.html;; *) echo style.css;; esac)"
+            if grep -qi '^set-cookie:' "$RUNNER_TEMP/h"; then echo "::error::$p sets a cookie."; exit 1; fi
+          done
+          for p in /.git/config /.git/HEAD /README.md /AGENTS.md /wrangler.json; do
+            code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "$SITE_URL$p")"
+            [[ "$code" == 404 ]] || { echo "::error::$p answers HTTP $code."; exit 1; }
+          done
+          echo 'live site: OK (same bytes, no cookies, nothing else served)'
