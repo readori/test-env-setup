@@ -6,14 +6,19 @@
 #
 #   sign   : only with SIGN=yes and after both passed: Developer ID, notarized, stapled -> artifact Tidybook-signed
 #   signed : no secrets; a quarantined copy from the disk image must pass Gatekeeper, then it is opened
+#   publish: only with PUBLISH=yes in the request and after all of the above: a new release tidybook-vX.Y.Z of
+#            readori/Mole on that commit, which must be on its main, with ci-requests/tidybook-notes.md as notes.
+#            A version that is already released is left as it is.
 #
 # The source is public, so the artifacts may be public here.
 #
 # Secrets used (sign only): MACOS_DEVID_P12_BASE64 + MACOS_DEVID_P12_PASSWORD (Developer ID Application),
 # ASC_KEY_ID + ASC_ISSUER_ID + ASC_PRIVATE_KEY (notarytool), ASC_TEAM_ID (the certificate must be this team's).
 # They live in a keychain made for the run and deleted at the end.
+# Secret used (publish only): TARGET_REPO_PAT, which needs Contents: write on readori/Mole. That job runs no code of
+# the source.
 #
-# Triggers: workflow_dispatch, or a push that changes ci-requests/tidybook-macos.env (REF=<full commit SHA>, SIGN=yes|no).
+# Triggers: workflow_dispatch, or a push that changes ci-requests/tidybook-macos.env (REF=<full commit SHA>, SIGN=yes|no, PUBLISH=yes|no).
 # The request file is parsed with a strict pattern, never executed. Never pull_request.
 name: Tidybook macOS app
 
@@ -52,6 +57,7 @@ jobs:
     outputs:
       ref: ${{ steps.request.outputs.ref }}
       sign: ${{ steps.request.outputs.sign }}
+      publish: ${{ steps.request.outputs.publish }}
     steps:
       - name: Read the request
         id: request
@@ -65,6 +71,7 @@ jobs:
             ASKED="$(curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" | tr -d '\r')"
             REF="$(sed -n 's/^REF=//p' <<<"$ASKED" | head -n 1)"
             if [[ "$(sed -n 's/^SIGN=//p' <<<"$ASKED" | head -n 1)" == yes ]]; then SIGN=true; fi
+            if [[ "$(sed -n 's/^PUBLISH=//p' <<<"$ASKED" | head -n 1)" == yes ]]; then echo "publish=yes" >> "$GITHUB_OUTPUT"; fi
           fi
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full commit SHA.'; exit 64; }
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
@@ -255,3 +262,39 @@ jobs:
           name: Tidybook-signed-screens
           path: screens/*.png
           if-no-files-found: warn
+
+  publish:
+    needs: [request, signed]
+    if: needs.request.outputs.publish == 'yes'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Tidybook-signed
+      - name: Release on readori/Mole
+        env:
+          GH_TOKEN: ${{ secrets.TARGET_REPO_PAT }}
+          REPO: readori/Mole
+          REF: ${{ needs.request.outputs.ref }}
+          NOTES_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/tidybook-notes.md
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" ]] || { echo '::error::Missing secret TARGET_REPO_PAT.'; exit 78; }
+          sha256sum -c SHA256SUMS
+          DMG="$(ls *.dmg)"
+          [[ "$DMG" =~ ^Tidybook-([0-9]+\.[0-9]+\.[0-9]+)\.dmg$ ]] || { echo "::error::unexpected file $DMG."; exit 65; }
+          VERSION="${BASH_REMATCH[1]}"; TAG="tidybook-v$VERSION"
+          # Every release, drafts included; a failed request stops here instead of looking like "none".
+          TAGS="$(gh api --paginate "repos/$REPO/releases?per_page=100" --jq '.[].tag_name')"
+          if grep -qxF "$TAG" <<<"$TAGS"; then echo "::notice::$TAG is already released; nothing was changed."; exit 0; fi
+          # An existing tag would win over --target, so it must not point elsewhere.
+          OLD="$(git ls-remote "https://github.com/$REPO" "refs/tags/$TAG" "refs/tags/$TAG^{}" | tail -n 1 | cut -f1)"
+          [[ -z "$OLD" || "$OLD" == "$REF" ]] || { echo "::error::tag $TAG is on another commit."; exit 65; }
+          WHERE="$(gh api "repos/$REPO/compare/main...$REF" --jq .status)"
+          [[ "$WHERE" == identical || "$WHERE" == behind ]] || { echo '::error::the commit is not on main.'; exit 65; }
+          curl -fsSL --retry 3 --max-time 30 "$NOTES_URL" -o notes.md
+          grep -qF "$DMG" notes.md || { echo "::error::the notes are not about $DMG."; exit 65; }
+          gh release create "$TAG" "$DMG" SHA256SUMS -R "$REPO" --target "$REF" --title "清册 Tidybook $VERSION" --notes-file notes.md --latest \
+            || { echo '::error::The release was not made. TARGET_REPO_PAT needs Contents: write on readori/Mole.'; exit 1; }
+          echo "- Released: https://github.com/$REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
