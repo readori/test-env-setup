@@ -1,0 +1,130 @@
+# Tidybook / 清册 (public, readori/Mole, folder desktop/): the macOS app, signed for the building Mac only.
+#
+#   app    : word and page checks, engine tests, build.sh, then the app is opened in three languages and photographed
+#            -> artifacts Tidybook (the app) and Tidybook-screens
+#   engine : the real engine on this throwaway Mac: checks, lists, uninstalls a made-up app, and really cleans
+#
+# No secrets. The source is public, so the artifacts may be public here.
+#
+# Triggers: workflow_dispatch, or a push that changes ci-requests/tidybook-macos.env (REF=<full commit SHA>).
+# The request file is parsed with a strict pattern, never executed. Never pull_request.
+name: Tidybook macOS app
+
+run-name: Tidybook macOS app · ${{ inputs.ref || 'request (ci-requests/tidybook-macos.env)' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'Full commit SHA of readori/Mole'
+        required: true
+        type: string
+  push:
+    branches: [main, claude/affectionate-ramanujan-se2psc]
+    paths: ['ci-requests/tidybook-macos.env']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tidybook-macos-${{ inputs.ref || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      ref: ${{ steps.request.outputs.ref }}
+    steps:
+      - name: Read the request
+        id: request
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+          REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/tidybook-macos.env
+        run: |
+          REF="$INPUT_REF"
+          [[ -n "$REF" ]] || REF="$(curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" | sed -n 's/^REF=//p' | head -n 1 | tr -d '\r')"
+          [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full commit SHA.'; exit 64; }
+          echo "ref=$REF" >> "$GITHUB_OUTPUT"
+
+  app:
+    needs: request
+    runs-on: macos-15
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/Mole
+          ref: ${{ needs.request.outputs.ref }}
+          persist-credentials: false
+      - name: Words and pages
+        run: node desktop/tests/lint.mjs
+      - name: Engine tests
+        run: swift test --package-path desktop
+      - name: Build the app
+        run: |
+          go version
+          bash desktop/build.sh
+          lipo -archs desktop/.build/app/Tidybook.app/Contents/MacOS/Tidybook
+      - name: How this macOS names the settings the pages refer to
+        continue-on-error: true
+        run: |
+          for f in $(find /System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex /System/Library/PreferencePanes/Security.prefPane -name '*.loctable' 2>/dev/null); do
+            for l in zh_CN zh_TW en; do plutil -extract "$l" json -o - "$f" 2>/dev/null | tr ',' '\n' | grep -iE '"[^"]*(FULL_?DISK|ALL_?FILES)[^"]*" *:' | sed "s|^|$l |" || true; done
+          done
+      - name: Open it in three languages
+        run: |
+          set -uo pipefail
+          app="$PWD/desktop/.build/app/Tidybook.app"
+          support="$HOME/Library/Application Support/Tidybook"
+          mkdir -p screens "$support"
+          shot() { # language appearance page
+            printf '{"language":"%s","appearance":"%s"}' "$1" "$2" > "$support/settings.json"
+            open "$app" --args -page "$3" || { echo '::error::it did not open.'; exit 1; }
+            sleep "${4:-7}"
+            pgrep -x Tidybook > /dev/null || { echo "::error::the app is not running ($1 $3)."; exit 1; }
+            screencapture -x "screens/$1-$2-$3.png" || echo '::warning::no screenshot'
+            pkill -x Tidybook; sleep 2
+          }
+          shot zh-Hans light overview 14
+          shot zh-Hans light clean
+          shot zh-Hant light settings
+          shot zh-Hant dark upkeep
+          shot en dark clean
+          shot en light overview 10
+          ls "$HOME/Library/Logs/DiagnosticReports" | grep -i tidybook && { echo '::error::it crashed.'; exit 1; } || true
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Tidybook-screens
+          path: screens/*.png
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Tidybook
+          path: desktop/.build/app/Tidybook-*.zip
+          if-no-files-found: error
+
+  engine:
+    needs: request
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/Mole
+          ref: ${{ needs.request.outputs.ref }}
+          persist-credentials: false
+      - name: Build the command line host and the engine
+        run: |
+          swift build --package-path desktop --product tidybook-devhost
+          make build
+      - name: Use the real engine
+        env:
+          TIDYBOOK_DISPOSABLE_MAC: '1'
+        run: node desktop/tests/mac-e2e.mjs "$(swift build --package-path desktop --show-bin-path)/tidybook-devhost" "$PWD" "$PWD/desktop/shims"
