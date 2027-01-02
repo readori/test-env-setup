@@ -169,12 +169,16 @@ jobs:
       - name: Build the command line host and the engine
         run: |
           swift build --package-path desktop --product tidybook-devhost
+          ! grep -q tidybook-hardware desktop/Package.swift || swift build --package-path desktop --product tidybook-hardware
           make build
           [[ ! -f desktop/tools/build-trash.sh ]] || bash desktop/tools/build-trash.sh bin/trash-go
       - name: Use the real engine
         env:
           TIDYBOOK_DISPOSABLE_MAC: '1'
-        run: node desktop/tests/mac-e2e.mjs "$(swift build --package-path desktop --show-bin-path)/tidybook-devhost" "$PWD" "$PWD/desktop/shims"
+        run: |
+          built="$(swift build --package-path desktop --show-bin-path)"
+          [[ ! -x "$built/tidybook-hardware" ]] || export TIDYBOOK_HARDWARE="$built/tidybook-hardware"
+          node desktop/tests/mac-e2e.mjs "$built/tidybook-devhost" "$PWD" "$PWD/desktop/shims"
 
   sign:
     needs: [request, app, engine]
