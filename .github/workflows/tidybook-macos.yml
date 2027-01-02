@@ -4,9 +4,16 @@
 #            -> artifacts Tidybook (the app) and Tidybook-screens
 #   engine : the real engine on this throwaway Mac: checks, lists, uninstalls a made-up app, and really cleans
 #
-# No secrets. The source is public, so the artifacts may be public here.
+#   sign   : only with SIGN=yes and after both passed: Developer ID, notarized, stapled -> artifact Tidybook-signed
+#   signed : no secrets; a quarantined copy from the disk image must pass Gatekeeper, then it is opened
 #
-# Triggers: workflow_dispatch, or a push that changes ci-requests/tidybook-macos.env (REF=<full commit SHA>).
+# The source is public, so the artifacts may be public here.
+#
+# Secrets used (sign only): MACOS_DEVID_P12_BASE64 + MACOS_DEVID_P12_PASSWORD (Developer ID Application),
+# ASC_KEY_ID + ASC_ISSUER_ID + ASC_PRIVATE_KEY (notarytool), ASC_TEAM_ID (the certificate must be this team's).
+# They live in a keychain made for the run and deleted at the end.
+#
+# Triggers: workflow_dispatch, or a push that changes ci-requests/tidybook-macos.env (REF=<full commit SHA>, SIGN=yes|no).
 # The request file is parsed with a strict pattern, never executed. Never pull_request.
 name: Tidybook macOS app
 
@@ -19,6 +26,10 @@ on:
         description: 'Full commit SHA of readori/Mole'
         required: true
         type: string
+      sign:
+        description: 'Also sign and notarize'
+        type: boolean
+        default: false
   push:
     branches: [main, claude/affectionate-ramanujan-se2psc]
     paths: ['ci-requests/tidybook-macos.env']
@@ -40,17 +51,24 @@ jobs:
     timeout-minutes: 5
     outputs:
       ref: ${{ steps.request.outputs.ref }}
+      sign: ${{ steps.request.outputs.sign }}
     steps:
       - name: Read the request
         id: request
         env:
           INPUT_REF: ${{ inputs.ref }}
+          INPUT_SIGN: ${{ inputs.sign }}
           REQUEST_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}/ci-requests/tidybook-macos.env
         run: |
-          REF="$INPUT_REF"
-          [[ -n "$REF" ]] || REF="$(curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" | sed -n 's/^REF=//p' | head -n 1 | tr -d '\r')"
+          REF="$INPUT_REF"; SIGN="$INPUT_SIGN"
+          if [[ -z "$REF" ]]; then
+            ASKED="$(curl -fsSL --retry 3 --max-time 30 "$REQUEST_URL" | tr -d '\r')"
+            REF="$(sed -n 's/^REF=//p' <<<"$ASKED" | head -n 1)"
+            if [[ "$(sed -n 's/^SIGN=//p' <<<"$ASKED" | head -n 1)" == yes ]]; then SIGN=true; fi
+          fi
           [[ "$REF" =~ ^[0-9a-f]{40}$ ]] || { echo '::error::ref must be a full commit SHA.'; exit 64; }
           echo "ref=$REF" >> "$GITHUB_OUTPUT"
+          if [[ "$SIGN" == true ]]; then echo "sign=yes" >> "$GITHUB_OUTPUT"; fi
 
   app:
     needs: request
@@ -75,12 +93,6 @@ jobs:
           go version
           bash desktop/build.sh
           lipo -archs desktop/.build/app/Tidybook.app/Contents/MacOS/Tidybook
-      - name: How this macOS names the settings the pages refer to
-        continue-on-error: true
-        run: |
-          for f in $(find /System/Library/ExtensionKit/Extensions/SecurityPrivacyExtension.appex /System/Library/PreferencePanes/Security.prefPane -name '*.loctable' 2>/dev/null); do
-            for l in zh_CN zh_TW en; do plutil -extract "$l" json -o - "$f" 2>/dev/null | tr ',' '\n' | grep -iE '"[^"]*(FULL_?DISK|ALL_?FILES)[^"]*" *:' | sed "s|^|$l |" || true; done
-          done
       - name: Open it in three languages
         run: |
           set -uo pipefail
@@ -136,3 +148,110 @@ jobs:
         env:
           TIDYBOOK_DISPOSABLE_MAC: '1'
         run: node desktop/tests/mac-e2e.mjs "$(swift build --package-path desktop --show-bin-path)/tidybook-devhost" "$PWD" "$PWD/desktop/shims"
+
+  sign:
+    needs: [request, app, engine]
+    if: needs.request.outputs.sign == 'yes'
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: readori/Mole
+          ref: ${{ needs.request.outputs.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Load the certificate and the notary key
+        env:
+          MACOS_DEVID_P12_BASE64: ${{ secrets.MACOS_DEVID_P12_BASE64 }}
+          MACOS_DEVID_P12_PASSWORD: ${{ secrets.MACOS_DEVID_P12_PASSWORD }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+          ASC_TEAM_ID: ${{ secrets.ASC_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in MACOS_DEVID_P12_BASE64 MACOS_DEVID_P12_PASSWORD ASC_KEY_ID ASC_ISSUER_ID ASC_PRIVATE_KEY ASC_TEAM_ID; do
+            [[ -n "${!name:-}" ]] || { echo "::error::Missing secret $name."; exit 78; }
+          done
+          umask 077
+          KEYS="$RUNNER_TEMP/tidybook-keys"; mkdir -p "$KEYS"
+          trap 'rm -rf "$KEYS"' EXIT
+          KEYCHAIN="$RUNNER_TEMP/tidybook.keychain-db"
+          PASS="$(openssl rand -hex 24)"; echo "::add-mask::$PASS"
+          security create-keychain -p "$PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 7200 "$KEYCHAIN"
+          security unlock-keychain -p "$PASS" "$KEYCHAIN"
+          python3 - "$KEYS" <<'PY'
+          import base64, os, sys
+          open(sys.argv[1] + "/cert.p12", "wb").write(base64.b64decode("".join(os.environ["MACOS_DEVID_P12_BASE64"].split())))
+          raw = os.environ["ASC_PRIVATE_KEY"].strip().replace("\\n", "\n")
+          key = raw if "PRIVATE KEY" in raw else base64.b64decode("".join(raw.split())).decode().strip()
+          open(sys.argv[1] + "/key.p8", "w").write(key + "\n")
+          PY
+          security import "$KEYS/cert.p12" -k "$KEYCHAIN" -f pkcs12 -P "$MACOS_DEVID_P12_PASSWORD" -T /usr/bin/codesign >/dev/null 2>&1 \
+            || { echo '::error::The .p12 could not be imported.'; exit 78; }
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASS" "$KEYCHAIN" >/dev/null 2>&1
+          security list-keychains -d user -s "$KEYCHAIN" "$HOME/Library/Keychains/login.keychain-db"
+          ID="$(security find-identity -v -p codesigning "$KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p')"
+          [[ "$(grep -c . <<<"$ID")" == 1 && "$ID" == *"($ASC_TEAM_ID)" ]] || { echo '::error::Expected exactly one Developer ID Application identity of ASC_TEAM_ID.'; exit 78; }
+          xcrun notarytool store-credentials tidybook-notary --key "$KEYS/key.p8" --key-id "$ASC_KEY_ID" --issuer "$ASC_ISSUER_ID" --keychain "$KEYCHAIN" >/dev/null \
+            || { echo '::error::The notary key was not accepted.'; exit 78; }
+          echo "NOTARY_KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+      - name: Build, sign, notarize, staple
+        run: TIDYBOOK_KEYCHAIN="$NOTARY_KEYCHAIN" TIDYBOOK_OUT="$PWD/dist" bash desktop/build.sh --notarize tidybook-notary
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/tidybook.keychain-db" || true
+      - name: Checksum
+        run: cd dist && shasum -a 256 *.dmg | tee SHA256SUMS | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Tidybook-signed
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS
+          if-no-files-found: error
+
+  signed:
+    needs: sign
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Tidybook-signed
+      - name: Gatekeeper on a downloaded copy
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c SHA256SUMS
+          DMG="$(ls *.dmg)"
+          xcrun stapler validate "$DMG"
+          xattr -w com.apple.quarantine "0083;$(printf '%x' "$(date +%s)");Safari;$(uuidgen)" "$DMG"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG"
+          mkdir mnt screens
+          hdiutil attach "$DMG" -nobrowse -readonly -mountpoint mnt
+          ditto mnt/Tidybook.app /Applications/Tidybook.app
+          hdiutil detach mnt
+          xcrun stapler validate /Applications/Tidybook.app
+          codesign --verify --deep --strict --verbose=2 /Applications/Tidybook.app
+          spctl --assess --type execute -vv /Applications/Tidybook.app
+          lipo -archs /Applications/Tidybook.app/Contents/MacOS/Tidybook
+          # Checked above; without the mark, opening does not wait for a click.
+          xattr -dr com.apple.quarantine /Applications/Tidybook.app
+      - name: Open it
+        run: |
+          set -uo pipefail
+          open /Applications/Tidybook.app || { echo '::error::it did not open.'; exit 1; }
+          sleep 15
+          pgrep -x Tidybook > /dev/null || { echo '::error::the app is not running.'; exit 1; }
+          screencapture -x screens/signed.png || echo '::warning::no screenshot'
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Tidybook-signed-screens
+          path: screens/*.png
+          if-no-files-found: warn
